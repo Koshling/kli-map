@@ -1,0 +1,309 @@
+package backend
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	directoryBatch   = 64
+	maxDepth         = 256
+	progressInterval = 180 * time.Millisecond
+)
+
+type fileID struct {
+	device, low, high uint64
+}
+
+type entryInfo struct {
+	kind  Kind
+	bytes uint64
+	links uint64
+	id    fileID
+}
+
+type entry struct {
+	name string
+	kind Kind
+}
+
+type linkOwner struct {
+	child int
+	bytes uint64
+}
+
+type traversal struct {
+	ctx      context.Context
+	snapshot Snapshot
+	publish  func(Snapshot)
+	next     time.Time
+	links    map[fileID]linkOwner
+}
+
+// Scan measures a directory and its immediate children. Published snapshots
+// are owned by the recipient. The caller controls cancellation and scheduling.
+func Scan(ctx context.Context, volume Volume, target ID, mode SizeMode, publish func(Snapshot)) Snapshot {
+	s := traversal{
+		ctx: ctx, publish: publish,
+		snapshot: Snapshot{Current: volume.territory(target), Mode: mode},
+		next:     time.Now().Add(progressInterval),
+	}
+	s.snapshot.Current.State = Scanning
+	if err := validateTarget(volume, target, mode); err != nil {
+		s.fail(err)
+		return s.snapshot
+	}
+	dir, err := openTarget(ctx, volume, target)
+	if err != nil {
+		s.fail(err)
+		return s.snapshot
+	}
+	defer dir.Close()
+
+	readErr := s.each(dir, func(e entry) {
+		child := Territory{ID: target.child(e.name), Parent: target, Name: e.name, Kind: e.kind, State: Unexplored}
+		if e.kind == Link || e.kind == Special {
+			child.State = Excluded
+		}
+		s.snapshot.Children = append(s.snapshot.Children, child)
+		s.progress()
+	})
+	s.next = time.Time{}
+	for index := range s.snapshot.Children {
+		if ctx.Err() != nil {
+			break
+		}
+		node := &s.snapshot.Children[index]
+		node.State = Scanning
+		startIssues := s.snapshot.Issues
+		kind, err := s.visit(dir, entry{name: node.Name, kind: node.Kind}, index, 1)
+		node.Kind = kind
+		node.State = childState(kind, err, s.snapshot.Issues != startIssues, s.ctx.Err() != nil)
+		s.progress()
+	}
+	switch {
+	case ctx.Err() != nil:
+		s.snapshot.Current.State = Canceled
+	case readErr != nil && len(s.snapshot.Children) == 0:
+		s.fail(readErr)
+	case readErr != nil || s.snapshot.Issues != 0:
+		if readErr != nil {
+			s.problem(readErr)
+		}
+		s.snapshot.Current.State = Partial
+	default:
+		s.snapshot.Current.State = Complete
+	}
+	orderChildren(s.snapshot.Children)
+	return s.snapshot
+}
+
+func childState(kind Kind, err error, hadIssues, canceled bool) State {
+	switch {
+	case canceled:
+		return Canceled
+	case errors.Is(err, os.ErrPermission):
+		return Unavailable
+	case err != nil || hadIssues:
+		return Partial
+	case kind == Link || kind == Mount || kind == Special:
+		return Excluded
+	default:
+		return Complete
+	}
+}
+
+func (s *traversal) each(dir *os.File, visit func(entry)) error {
+	for s.ctx.Err() == nil {
+		entries, err := readEntries(dir)
+		for _, e := range entries {
+			if s.ctx.Err() != nil {
+				return s.ctx.Err()
+			}
+			visit(e)
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return s.ctx.Err()
+}
+
+func (s *traversal) visit(parent *os.File, e entry, child, depth int) (Kind, error) {
+	s.snapshot.Visited++
+	kind := e.kind
+	if kind == Link || kind == Special {
+		s.progress()
+		return kind, nil
+	}
+	info, dir, err := inspect(parent, e.name, kind == Directory, s.snapshot.Mode)
+	if err != nil {
+		if errors.Is(err, errBoundary) {
+			return Mount, nil
+		}
+		if info.kind != Unknown {
+			kind = info.kind
+		}
+		s.problem(fmt.Errorf("%s: %w", e.name, err))
+		s.progress()
+		return kind, err
+	}
+	if dir == nil {
+		if info.kind == File {
+			s.addFile(child, info)
+		}
+		s.progress()
+		return info.kind, nil
+	}
+	defer dir.Close()
+	if depth == 1 {
+		s.snapshot.Children[child].Kind = Directory
+	}
+	if depth >= maxDepth {
+		err = fmt.Errorf("directory depth exceeds %d", maxDepth)
+	} else {
+		err = s.each(dir, func(e entry) { s.visit(dir, e, child, depth+1) })
+	}
+	if err != nil && s.ctx.Err() == nil {
+		s.problem(fmt.Errorf("%s: %w", e.name, err))
+	}
+	return Directory, err
+}
+
+func (s *traversal) addFile(child int, info entryInfo) {
+	node := &s.snapshot.Children[child]
+	if info.links > 1 {
+		if s.links == nil {
+			s.links = make(map[fileID]linkOwner)
+		}
+		if owner, ok := s.links[info.id]; ok {
+			previous := &s.snapshot.Children[owner.child]
+			if owner.child != child {
+				if previous.Kind == File {
+					previous.Shared = true
+				}
+				if node.Kind == File {
+					node.Shared = true
+				}
+				// Choose the earliest immediate child's name, independently of
+				// filesystem enumeration order. Links within that child tie.
+				if node.Name < previous.Name {
+					previous.Bytes -= owner.bytes
+					node.Bytes += owner.bytes
+					s.links[info.id] = linkOwner{child, owner.bytes}
+				}
+			}
+			if owner.bytes != info.bytes {
+				s.problem(errors.New("hard-linked file changed size during scan"))
+			}
+			return
+		}
+		if info.bytes <= math.MaxUint64-s.snapshot.Current.Bytes {
+			s.links[info.id] = linkOwner{child, info.bytes}
+		}
+	}
+	if info.bytes > math.MaxUint64-s.snapshot.Current.Bytes {
+		s.problem(errors.New("size exceeds uint64"))
+		return
+	}
+	node.Bytes += info.bytes
+	s.snapshot.Current.Bytes += info.bytes
+}
+
+func (s *traversal) progress() {
+	if s.publish == nil || time.Now().Before(s.next) {
+		return
+	}
+	copy := s.snapshot
+	copy.Children = slices.Clone(copy.Children)
+	s.publish(copy)
+	s.next = time.Now().Add(progressInterval)
+}
+
+func (s *traversal) problem(err error) {
+	s.snapshot.Issues++
+	if s.snapshot.Issue == "" {
+		s.snapshot.Issue = err.Error()
+	}
+}
+
+func (s *traversal) fail(err error) {
+	if s.ctx.Err() != nil {
+		s.snapshot.Current.State = Canceled
+		return
+	}
+	s.problem(err)
+	s.snapshot.Current.State = Unavailable
+}
+
+var errBoundary = errors.New("mount boundary")
+
+func openTarget(ctx context.Context, volume Volume, target ID) (*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if volume.root == "" {
+		return nil, errors.New("volume has no accessible root")
+	}
+	dir, err := openRoot(volume)
+	if err != nil || target.Path == "" {
+		return dir, err
+	}
+	for part := range strings.SplitSeq(target.Path, "/") {
+		if err := ctx.Err(); err != nil {
+			dir.Close()
+			return nil, err
+		}
+		info, next, err := inspect(dir, part, true, Logical)
+		dir.Close()
+		if err != nil {
+			return nil, err
+		}
+		if info.kind != Directory {
+			return nil, errors.New("target is no longer a scannable directory")
+		}
+		dir = next
+	}
+	return dir, nil
+}
+
+// Detail reads the selected file's size before hard-link attribution.
+func Detail(ctx context.Context, volume Volume, target ID, mode SizeMode) (Details, error) {
+	if err := validateTarget(volume, target, mode); err != nil {
+		return Details{}, err
+	}
+	if target.Path == "" {
+		return Details{}, errors.New("file territory required")
+	}
+	node := volume.territory(target)
+	parent, err := openTarget(ctx, volume, target.Parent())
+	if err != nil {
+		return Details{}, err
+	}
+	defer parent.Close()
+	if err := ctx.Err(); err != nil {
+		return Details{}, err
+	}
+	info, dir, err := inspect(parent, node.Name, false, mode)
+	if dir != nil {
+		dir.Close()
+	}
+	if err != nil {
+		return Details{}, err
+	}
+	if info.kind != File {
+		return Details{}, errors.New("target is no longer a regular file")
+	}
+	node.Kind, node.State, node.Bytes = File, Complete, info.bytes
+	return Details{Territory: node, Links: info.links}, nil
+}

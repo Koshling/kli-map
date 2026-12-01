@@ -32,3 +32,9 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+/AGENTS.md
+/.agents/
+/kli-map
+/kli-map.exe
+/.gocache/
