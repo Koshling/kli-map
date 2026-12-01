@@ -57,17 +57,6 @@ func markCanceled(view *backend.Snapshot) {
 	}
 }
 
-func (a *app) demoProvinces(v backend.Volume) {
-	for i, child := range a.view.Children {
-		if i >= 8 {
-			break
-		}
-		if child.Kind == backend.Directory {
-			a.atlas.save(backend.DemoScan(v, child.ID, a.mode))
-		}
-	}
-}
-
 func (a *app) atlasKey(key rune) bool {
 	m := a.atlas
 	if m == nil {
@@ -77,6 +66,7 @@ func (a *app) atlasKey(key rune) bool {
 	case 'a', 'A':
 		m.used = !m.used
 		m.frame = nil
+		m.pathDirty = true
 	case 's', 'S':
 		switch m.options.Style {
 		case render.ASCII:
@@ -94,45 +84,79 @@ func (a *app) atlasKey(key rune) bool {
 
 func (a *app) atlasFrame() *atlasFrame {
 	if a.atlas.frame == nil {
+		if a.atlas.pathDirty {
+			a.rebuildAtlasPath()
+		}
 		a.atlas.frame = a.atlas.build(a.volumes, a.target, a.view)
 	}
 	return a.atlas.frame
 }
 
-func (f *atlasFrame) picture(selected backend.ID) render.Map {
-	m := render.Map{Bounds: f.fit, Sample: func(x, y int) uint8 {
+func (a *app) picture(f *atlasFrame) render.Map {
+	index := func(x, y int) int {
 		if x < 0 || y < 0 || x >= mapWidth || y >= mapHeight {
 			return 0
 		}
-		if i := f.surface[y*mapWidth+x]; i != 0 {
-			return f.land[i-1].color
+		return f.surface[y*mapWidth+x]
+	}
+	m := render.Map{Bounds: f.fit, Sample: func(x, y int) uint8 {
+		i := index(x, y)
+		if i == 0 {
+			return 0
+		}
+		r := f.land[i-1]
+		// In the rare case where all political colors are used by
+		// neighbors, draw a thin boundary between the same-color owners.
+		if r.kind == political {
+			for _, n := range neighbors(y*mapWidth + x) {
+				if n >= 0 {
+					j := f.surface[n]
+					if j > i && f.land[j-1].color == r.color && f.land[j-1].id != r.id {
+						return 9
+					}
+				}
+			}
+		}
+		return r.color
+	}, Owner: func(x, y int) int {
+		i := index(x, y)
+		if i != 0 && f.land[i-1].id != a.target {
+			return i
 		}
 		return 0
 	}}
-	for p, color := range f.marks {
-		m.Marks = append(m.Marks, render.MapMark{X: p % mapWidth, Y: p / mapWidth, Color: color})
+	volumes := make(map[string]string, len(a.volumes))
+	for _, v := range a.volumes {
+		volumes[v.ID] = v.Name
 	}
-	sort.Slice(m.Marks, func(i, j int) bool {
-		a, b := m.Marks[i], m.Marks[j]
-		return a.Y*mapWidth+a.X < b.Y*mapWidth+b.X
+	seen := make(map[backend.ID]bool)
+	regions := make([]int, len(f.land))
+	for i := range regions {
+		regions[i] = i
+	}
+	sort.SliceStable(regions, func(i, j int) bool {
+		return f.land[regions[i]].actual > f.land[regions[j]].actual
 	})
-	for _, r := range f.land {
-		if selected != (backend.ID{}) && r.id == selected {
-			p := r.mark
-			if p < 0 {
-				p = r.center
-			}
-			if p >= 0 {
-				m.Marks = append(m.Marks, render.MapMark{X: p % mapWidth, Y: p / mapWidth, Focus: true})
-			}
-			break
+	for _, i := range regions {
+		r := f.land[i]
+		if r.mark >= 0 {
+			m.Marks = append(m.Marks, render.MapMark{X: r.mark % mapWidth, Y: r.mark / mapWidth, Color: f.marks[r.mark], Owner: i + 1})
 		}
+		if seen[r.id] || r.id == a.target || r.center < 0 || r.actual < 4 || r.color == 0 {
+			continue
+		}
+		seen[r.id] = true
+		name := volumes[r.id.Volume]
+		if r.id.Path != "" {
+			name = idName(r.id)
+		}
+		m.Labels = append(m.Labels, render.MapLabel{Owner: i + 1, X: r.center % mapWidth, Y: r.center / mapWidth, Text: name})
 	}
 	return m
 }
 
 func (a *app) atlasRows(width, height int, phase int) []string {
-	width-- // Leave the autowrap column untouched.
+	width, height = min(512, width-1), min(256, height) // Leave the autowrap column untouched.
 	if width <= 0 || height <= 0 {
 		return nil
 	}
@@ -141,6 +165,7 @@ func (a *app) atlasRows(width, height int, phase int) []string {
 		title += "   SYNTHETIC DEMO"
 	}
 	if width < 40 || height < 10 {
+		a.atlas.ui.projection = nil
 		return []string{render.Fit(title, width), render.Fit("Resize terminal   Q quit", width)}[:min(height, 2)]
 	}
 	m := a.atlas
@@ -156,7 +181,14 @@ func (a *app) atlasRows(width, height int, phase int) []string {
 	heading := "World"
 	status := string(a.mode) + " file sizes"
 	if a.target.Volume != "" {
-		heading = a.heading(phase)
+		level := "Continent"
+		if a.target.Path != "" {
+			level = "Country"
+			if strings.Contains(a.target.Path, "/") {
+				level = "Region"
+			}
+		}
+		heading = level + " / " + a.heading(phase)
 		status = a.view.Current.State.String() + " / " + status
 		if a.busy() && (a.pending != nil && a.pending.kind != detail || a.result != nil && !a.discard && a.job.kind == scan) {
 			status = "Surveying / " + string(a.mode)
@@ -177,7 +209,10 @@ func (a *app) atlasRows(width, height int, phase int) []string {
 	}
 	rows[2], rows[height-4] = render.Styled("90", strings.Repeat(line, width)), render.Styled("90", strings.Repeat(line, width))
 	f := a.atlasFrame()
-	copy(rows[3:height-4], f.picture(a.selectedID()).Rows(width, height-7, m.options.Style))
+	p := a.atlasProjection(width, height-7)
+	u := &m.ui
+	mapRows := p.Rows(u.x, u.y, a.landIndex(u.selected), m.options.Light)
+	copy(rows[3:height-4], u.animate(mapRows))
 	if f.fit.Width() == 0 {
 		text := "No mounted local volumes"
 		if a.busy() {
@@ -193,18 +228,12 @@ func (a *app) atlasRows(width, height int, phase int) []string {
 	}
 	if message != "" {
 		rows[height-2] = render.Styled("33", render.Fit(message, width))
-	} else if width >= 76 {
-		rows[height-2] = render.Styled("97", "Free") + "   " + render.Styled("91", "Terra Incognita") + "   " + render.Styled("90", "Unattributed / grouped") + "   * Small   " + render.Styled("96", "+ Selected")
 	}
-	selectKeys := "←/→ select"
-	if m.options.Style == render.ASCII {
-		selectKeys = "Left/Right select"
-	}
-	controls := selectKeys + "  Enter in  BS back  A area  S style  R scan  Esc stop  Q quit"
-	if len([]rune(controls)) > width {
-		controls = selectKeys + "  Enter in  BS back  Q quit"
-	}
+	controls := "Arrows move  +/- zoom  K info  / search  ? keys  Q quit"
 	rows[height-1] = render.Fit(controls, width)
+	if u.panel != panelNone {
+		a.drawAtlasPanel(rows, width, phase)
+	}
 	return rows
 }
 
@@ -215,17 +244,15 @@ func splitRow(left, right string, width int) string {
 }
 
 func (a *app) atlasSelection() string {
-	if a.file != nil {
-		return a.selection()
-	}
 	if a.count() == 0 && a.target.Volume != "" && a.view.Current.State == backend.Complete {
 		return "Empty directory"
 	}
 	if a.selectedID() == (backend.ID{}) {
 		return ""
 	}
-	if a.target.Volume == "" {
-		v := a.volumes[a.index]
+	id := a.selectedID()
+	if id.Path == "" {
+		v, _ := a.volume(id.Volume)
 		kind := "Continent"
 		if v.Removable {
 			kind = "Island"
@@ -235,25 +262,65 @@ func (a *app) atlasSelection() string {
 		}
 		return fmt.Sprintf("%s / %s   %s", v.Name, kind, describeVolume(v))
 	}
-	child := a.view.Children[a.index]
+	child, ok := a.atlasTerritory(id)
+	if !ok {
+		return idName(id)
+	}
 	size := ""
 	if child.Bytes > 0 || child.State == backend.Complete {
 		size = "   " + formatBytes(child.Bytes) + " measured"
 	}
-	return a.selection() + size
+	return fmt.Sprintf("%s   %s   %s%s", child.Name, child.Kind, child.State, size)
 }
 
 // Preview renders one synthetic frame without opening a terminal session.
 func Preview(out io.Writer, width, height int, mode backend.SizeMode, options Options) error {
+	return PreviewScene(out, width, height, mode, options, "world")
+}
+
+func PreviewScene(out io.Writer, width, height int, mode backend.SizeMode, options Options, scene string) error {
 	a := app{mode: mode, demo: true, volumes: backend.DemoVolumes()}
+	if options.FileDemo && scene != "world" {
+		return fmt.Errorf("atlas preview scenes require map view")
+	}
 	if !options.FileDemo {
+		options.NoAnimation = true
 		a.atlas = newAtlas(options)
 		for _, v := range a.volumes {
-			a.atlas.save(backend.DemoScan(v, v.Root(), mode))
+			a.atlas.save(backend.DemoScanAtlas(v, v.Root(), mode))
+		}
+		v := a.volumes[0]
+		archive := backend.ID{Volume: v.ID, Path: "Archives"}
+		switch scene {
+		case "world":
+		case "selection":
+			a.atlas.ui.selected = archive
+		case "info":
+			a.atlas.ui.selected = archive
+			a.atlas.ui.panel, a.atlas.ui.inspected = panelInfo, archive
+		case "continent", "country", "empty":
+			a.target = v.Root()
+			if scene == "country" {
+				a.target = archive
+			} else if scene == "empty" {
+				a.target.Path = "Empty"
+			}
+			a.view = backend.DemoScanAtlas(v, a.target, mode)
+			a.atlas.save(a.view)
+			a.atlas.pathDirty = true
+			a.showEmptyAtlas()
+		default:
+			return fmt.Errorf("unknown preview scene %q", render.Fit(scene, 40))
 		}
 	}
-	for _, row := range a.rows(width, height, 0) {
-		if _, err := fmt.Fprintln(out, row+"\x1b[0m"); err != nil {
+	rows := a.rows(width, height, 0)
+	reset := "\x1b[0m"
+	if options.NoColor {
+		render.WithoutColor(rows)
+		reset = ""
+	}
+	for _, row := range rows {
+		if _, err := fmt.Fprintln(out, row+reset); err != nil {
 			return err
 		}
 	}
