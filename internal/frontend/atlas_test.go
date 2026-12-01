@@ -11,6 +11,7 @@ import (
 
 	"kli-map/internal/backend"
 	"kli-map/internal/render"
+	"kli-map/internal/terminal"
 )
 
 func demoAtlas(voronoi bool) app {
@@ -131,6 +132,68 @@ func TestAtlasSurveyRefreshAndCancel(t *testing.T) {
 	}
 	if len(a.atlas.snapshots) != len(a.volumes) {
 		t.Fatal("refresh omitted a volume")
+	}
+}
+
+func TestAtlasHorizontalArrowsSelect(t *testing.T) {
+	a := demoAtlas(false)
+	a.key(terminal.Right)
+	if a.target.Volume != "" || a.selectedID() != a.volumes[1].Root() {
+		t.Fatal("Right should select the next volume without entering it")
+	}
+	a.key(terminal.Left)
+	if a.selectedID() != a.volumes[0].Root() {
+		t.Fatal("Left should select the previous volume")
+	}
+	a.key('\r')
+	a.key(terminal.Right)
+	a.key(terminal.Left)
+	if a.target != a.volumes[0].Root() || a.selectedID().Path != "Archives" {
+		t.Fatal("arrows should change selection within the same territory")
+	}
+	a.key(8)
+	if a.target.Volume != "" {
+		t.Fatal("Backspace did not return to the world")
+	}
+}
+
+func TestAtlasKeepsSurveyFrameUntilResult(t *testing.T) {
+	a := demoAtlas(false)
+	v := a.volumes[0]
+	original := a.atlasFrame()
+	a.key('r')
+	a.start(t.Context())
+	receive(t, &a)
+	refreshed := a.atlasFrame()
+	if !slices.Equal(original.surface, refreshed.surface) || !slices.Equal(original.land, refreshed.land) {
+		t.Fatal("starting a refresh changed the last surveyed geometry")
+	}
+	a.start(t.Context())
+	progress := backend.Snapshot{Current: backend.Territory{ID: v.Root(), State: backend.Scanning},
+		Children: []backend.Territory{{ID: backend.ID{Volume: v.ID, Path: "Still scanning"}, State: backend.Scanning}}, Visited: 512}
+	a.accept(result{view: &progress})
+	if a.atlasFrame() != refreshed || a.atlas.progress == nil {
+		t.Fatal("progress should update status without rebuilding the frame")
+	}
+	a.key(27)
+	receive(t, &a)
+	view := a.atlas.snapshots[v.Root()]
+	if view.Current.State != backend.Canceled || len(view.Children) != 1 || view.Children[0].State != backend.Canceled || a.atlas.progress != nil {
+		t.Fatalf("cancel did not retain the partial survey: %+v", view)
+	}
+}
+
+func TestAtlasLocatorStaysAtIDAnchor(t *testing.T) {
+	b := atlasBuilder{atlasFrame: &atlasFrame{marks: make(map[int]uint8)}, atlasState: newAtlas(Options{Seed: 42})}
+	cells := baseShape().cells()
+	r := land{id: backend.ID{Volume: "disk", Path: "tiny"}, kind: unknownLand, center: -1}
+	p := b.addMark(cells, r, 8)
+	if p < 0 {
+		t.Fatal("no locator assigned")
+	}
+	r.kind, r.center = political, cells[len(cells)-1]
+	if p == cells[0] || b.addMark(cells[1:], r, 2) != p || b.marks[p] != 2 {
+		t.Fatal("a new state, center, or unrelated cell moved the locator")
 	}
 }
 
