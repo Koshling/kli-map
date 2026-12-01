@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -64,6 +65,7 @@ func inspect(parent *os.File, name string, _ bool, mode SizeMode) (entryInfo, *o
 	if err := syscall.Fstat(fd, &stat); err != nil {
 		return info, nil, err
 	}
+	info.modified = time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec)
 	switch stat.Mode & syscall.S_IFMT {
 	case syscall.S_IFDIR:
 		info.kind = Directory
@@ -94,6 +96,14 @@ func openDirectory(fd int, name string) (*os.File, error) {
 		return nil, err
 	}
 	return os.NewFile(uintptr(child), name), nil
+}
+
+func directoryTimes(dir *os.File) (time.Time, time.Time, error) {
+	info, err := dir.Stat()
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	return time.Time{}, info.ModTime(), nil
 }
 
 func openRoot(v Volume) (*os.File, error) {

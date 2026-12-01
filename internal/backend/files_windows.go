@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -134,6 +135,12 @@ func inspect(parent *os.File, name string, directory bool, mode SizeMode) (entry
 		info.kind = Link
 		return info, nil, nil
 	}
+	if base.CreationTime.HighDateTime != 0 || base.CreationTime.LowDateTime != 0 {
+		info.created = time.Unix(0, base.CreationTime.Nanoseconds())
+	}
+	if base.LastWriteTime.HighDateTime != 0 || base.LastWriteTime.LowDateTime != 0 {
+		info.modified = time.Unix(0, base.LastWriteTime.Nanoseconds())
+	}
 	if directory {
 		return info, os.NewFile(uintptr(h), name), nil
 	}
@@ -183,4 +190,19 @@ func openRoot(v Volume) (*os.File, error) {
 		return nil, errors.New("volume root is not a plain directory")
 	}
 	return os.NewFile(uintptr(h), v.root), nil
+}
+
+func directoryTimes(dir *os.File) (created, modified time.Time, err error) {
+	var info syscall.ByHandleFileInformation
+	err = syscall.GetFileInformationByHandle(syscall.Handle(dir.Fd()), &info)
+	if err != nil {
+		return
+	}
+	if info.CreationTime.HighDateTime != 0 || info.CreationTime.LowDateTime != 0 {
+		created = time.Unix(0, info.CreationTime.Nanoseconds())
+	}
+	if info.LastWriteTime.HighDateTime != 0 || info.LastWriteTime.LowDateTime != 0 {
+		modified = time.Unix(0, info.LastWriteTime.Nanoseconds())
+	}
+	return
 }

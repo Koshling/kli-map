@@ -23,10 +23,11 @@ type fileID struct {
 }
 
 type entryInfo struct {
-	kind  Kind
-	bytes uint64
-	links uint64
-	id    fileID
+	kind              Kind
+	bytes             uint64
+	links             uint64
+	id                fileID
+	created, modified time.Time
 }
 
 type entry struct {
@@ -35,8 +36,8 @@ type entry struct {
 }
 
 type linkOwner struct {
-	child int
-	bytes uint64
+	child, sub int
+	bytes      uint64
 }
 
 type traversal struct {
@@ -45,15 +46,31 @@ type traversal struct {
 	publish  func(Snapshot)
 	next     time.Time
 	links    map[fileID]linkOwner
+	preview  bool
+	sub      int
+	active   *Snapshot
+	previews map[int]*Snapshot
 }
 
 // Scan measures a directory and its immediate children. Published snapshots
 // are owned by the recipient. The caller controls cancellation and scheduling.
 func Scan(ctx context.Context, volume Volume, target ID, mode SizeMode, publish func(Snapshot)) Snapshot {
+	return scan(ctx, volume, target, mode, publish, false)
+}
+
+func ScanAtlas(ctx context.Context, volume Volume, target ID, mode SizeMode, publish func(Snapshot)) Snapshot {
+	return scan(ctx, volume, target, mode, publish, true)
+}
+
+func scan(ctx context.Context, volume Volume, target ID, mode SizeMode, publish func(Snapshot), preview bool) Snapshot {
 	s := traversal{
 		ctx: ctx, publish: publish,
 		snapshot: Snapshot{Current: volume.territory(target), Mode: mode},
 		next:     time.Now().Add(progressInterval),
+		preview:  preview, sub: -1,
+	}
+	if preview {
+		s.previews = make(map[int]*Snapshot)
 	}
 	s.snapshot.Current.State = Scanning
 	if err := validateTarget(volume, target, mode); err != nil {
@@ -101,6 +118,7 @@ func Scan(ctx context.Context, volume Volume, target ID, mode SizeMode, publish 
 	default:
 		s.snapshot.Current.State = Complete
 	}
+	s.snapshot.Previews = s.finishPreviews()
 	orderChildren(s.snapshot.Children)
 	return s.snapshot
 }
@@ -172,7 +190,11 @@ func (s *traversal) visit(parent *os.File, e entry, child, depth int) (Kind, err
 	if depth >= maxDepth {
 		err = fmt.Errorf("directory depth exceeds %d", maxDepth)
 	} else {
-		err = s.each(dir, func(e entry) { s.visit(dir, e, child, depth+1) })
+		if depth == 1 && s.preview {
+			err = s.surveyPreview(dir, child)
+		} else {
+			err = s.each(dir, func(e entry) { s.visit(dir, e, child, depth+1) })
+		}
 	}
 	if err != nil && s.ctx.Err() == nil {
 		s.problem(fmt.Errorf("%s: %w", e.name, err))
@@ -200,7 +222,15 @@ func (s *traversal) addFile(child int, info entryInfo) {
 				if node.Name < previous.Name {
 					previous.Bytes -= owner.bytes
 					node.Bytes += owner.bytes
-					s.links[info.id] = linkOwner{child, owner.bytes}
+					s.adjustPreview(owner.child, owner.sub, owner.bytes, false)
+					s.adjustPreview(child, s.sub, owner.bytes, true)
+					s.links[info.id] = linkOwner{child, s.sub, owner.bytes}
+				}
+			} else if s.active != nil && owner.sub != s.sub {
+				if owner.sub >= 0 && s.sub >= 0 && s.active.Children[s.sub].Name < s.active.Children[owner.sub].Name {
+					s.adjustPreview(child, owner.sub, owner.bytes, false)
+					s.adjustPreview(child, s.sub, owner.bytes, true)
+					s.links[info.id] = linkOwner{child, s.sub, owner.bytes}
 				}
 			}
 			if owner.bytes != info.bytes {
@@ -209,7 +239,7 @@ func (s *traversal) addFile(child int, info entryInfo) {
 			return
 		}
 		if info.bytes <= math.MaxUint64-s.snapshot.Current.Bytes {
-			s.links[info.id] = linkOwner{child, info.bytes}
+			s.links[info.id] = linkOwner{child, s.sub, info.bytes}
 		}
 	}
 	if info.bytes > math.MaxUint64-s.snapshot.Current.Bytes {
@@ -218,6 +248,7 @@ func (s *traversal) addFile(child int, info entryInfo) {
 	}
 	node.Bytes += info.bytes
 	s.snapshot.Current.Bytes += info.bytes
+	s.adjustPreview(child, s.sub, info.bytes, true)
 }
 
 func (s *traversal) progress() {
@@ -244,6 +275,7 @@ func (s *traversal) fail(err error) {
 	}
 	s.problem(err)
 	s.snapshot.Current.State = Unavailable
+	s.snapshot.Missing = errors.Is(err, os.ErrNotExist)
 }
 
 var errBoundary = errors.New("mount boundary")
@@ -305,5 +337,18 @@ func Detail(ctx context.Context, volume Volume, target ID, mode SizeMode) (Detai
 		return Details{}, errors.New("target is no longer a regular file")
 	}
 	node.Kind, node.State, node.Bytes = File, Complete, info.bytes
-	return Details{Territory: node, Links: info.links}, nil
+	return Details{Territory: node, Links: info.links, Created: info.created, Modified: info.modified}, nil
+}
+
+func DirectoryDetail(ctx context.Context, volume Volume, target ID, mode SizeMode) (Details, error) {
+	if err := validateTarget(volume, target, mode); err != nil {
+		return Details{}, err
+	}
+	dir, err := openTarget(ctx, volume, target)
+	if err != nil {
+		return Details{}, err
+	}
+	defer dir.Close()
+	created, modified, err := directoryTimes(dir)
+	return Details{Territory: volume.territory(target), Created: created, Modified: modified}, err
 }
