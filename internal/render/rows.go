@@ -47,6 +47,9 @@ func Fit(text string, columns int) string {
 	return fitted
 }
 
+// FitWidth returns the sanitized string and its estimated column count.
+func FitWidth(text string, columns int) (string, int) { return fit(text, columns) }
+
 func Pad(text string, columns int) string {
 	fitted, used := fit(text, columns)
 	return fitted + strings.Repeat(" ", max(0, columns-used))

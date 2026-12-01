@@ -9,6 +9,9 @@ import (
 )
 
 func (a *app) rows(width, height int, phase int) []string {
+	if a.atlas != nil {
+		return a.atlasRows(width, height, phase)
+	}
 	// Leave the terminal's final column untouched to avoid auto-wrap.
 	width, height = min(320, width-1), min(120, height)
 	if width <= 0 || height <= 0 {
