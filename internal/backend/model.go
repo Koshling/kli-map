@@ -104,13 +104,14 @@ type Territory struct {
 }
 
 type Snapshot struct {
-	Current   Territory
-	Children  []Territory
-	Mode      SizeMode
-	Visited   uint64
-	Issues    uint64
-	Issue     string
-	Synthetic bool
+	SurveyedAt time.Time
+	Current    Territory
+	Children   []Territory
+	Mode       SizeMode
+	Visited    uint64
+	Issues     uint64
+	Issue      string
+	Synthetic  bool
 	// Previews contains bounded, one-level summaries from the same survey.
 	Previews []Snapshot
 	Limited  bool

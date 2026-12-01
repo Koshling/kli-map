@@ -41,15 +41,17 @@ type linkOwner struct {
 }
 
 type traversal struct {
-	ctx      context.Context
-	snapshot Snapshot
-	publish  func(Snapshot)
-	next     time.Time
-	links    map[fileID]linkOwner
-	preview  bool
-	sub      int
-	active   *Snapshot
-	previews map[int]*Snapshot
+	linkedEntry, linkedDirectory bool
+	pinned                       map[int]*Snapshot
+	ctx                          context.Context
+	snapshot                     Snapshot
+	publish                      func(Snapshot)
+	next                         time.Time
+	links                        map[fileID]linkOwner
+	preview                      bool
+	sub                          int
+	active                       *Snapshot
+	previews                     map[int]*Snapshot
 }
 
 // Scan measures a directory and its immediate children. Published snapshots
@@ -70,6 +72,7 @@ func scan(ctx context.Context, volume Volume, target ID, mode SizeMode, publish 
 		preview:  preview, sub: -1,
 	}
 	if preview {
+		s.pinned = make(map[int]*Snapshot)
 		s.previews = make(map[int]*Snapshot)
 	}
 	s.snapshot.Current.State = Scanning
@@ -84,25 +87,46 @@ func scan(ctx context.Context, volume Volume, target ID, mode SizeMode, publish 
 	}
 	defer dir.Close()
 
+	visitChild := func(index int) {
+		node := &s.snapshot.Children[index]
+		node.State = Scanning
+		issues := s.snapshot.Issues
+		kind, err := s.visit(dir, entry{name: node.Name, kind: node.Kind}, index, 1)
+		node.Kind, node.State = kind, childState(kind, err, issues != s.snapshot.Issues, s.ctx.Err() != nil)
+	}
+	var stable entryHeap
 	readErr := s.each(dir, func(e entry) {
 		child := Territory{ID: target.child(e.name), Parent: target, Name: e.name, Kind: e.kind, State: Unexplored}
 		if e.kind == Link || e.kind == Special {
 			child.State = Excluded
 		}
+		index := len(s.snapshot.Children)
 		s.snapshot.Children = append(s.snapshot.Children, child)
+		if preview {
+			s.linkedEntry, s.linkedDirectory = false, false
+			visitChild(index)
+			if !s.linkedEntry && !s.linkedDirectory {
+				slot := stable.keep(&s.snapshot, index, 4096)
+				if slot != index {
+					v := s.previews[index]
+					delete(s.previews, index)
+					if slot >= 0 {
+						delete(s.previews, slot)
+						if v != nil {
+							s.previews[slot] = v
+						}
+					}
+				}
+			}
+		}
 		s.progress()
 	})
 	s.next = time.Time{}
 	for index := range s.snapshot.Children {
-		if ctx.Err() != nil {
+		if preview || ctx.Err() != nil {
 			break
 		}
-		node := &s.snapshot.Children[index]
-		node.State = Scanning
-		startIssues := s.snapshot.Issues
-		kind, err := s.visit(dir, entry{name: node.Name, kind: node.Kind}, index, 1)
-		node.Kind = kind
-		node.State = childState(kind, err, s.snapshot.Issues != startIssues, s.ctx.Err() != nil)
+		visitChild(index)
 		s.progress()
 	}
 	switch {
@@ -118,7 +142,11 @@ func scan(ctx context.Context, volume Volume, target ID, mode SizeMode, publish 
 	default:
 		s.snapshot.Current.State = Complete
 	}
+	s.snapshot.SurveyedAt = time.Now()
 	s.snapshot.Previews = s.finishPreviews()
+	if preview {
+		limitChildren(&s.snapshot, 4096)
+	}
 	orderChildren(s.snapshot.Children)
 	return s.snapshot
 }
@@ -205,6 +233,7 @@ func (s *traversal) visit(parent *os.File, e entry, child, depth int) (Kind, err
 func (s *traversal) addFile(child int, info entryInfo) {
 	node := &s.snapshot.Children[child]
 	if info.links > 1 {
+		s.linkedEntry = true
 		if s.links == nil {
 			s.links = make(map[fileID]linkOwner)
 		}
