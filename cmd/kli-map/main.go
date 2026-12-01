@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -31,6 +32,11 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (err error) 
 	flags.SetOutput(errOut)
 	size := flags.String("size", string(backend.DefaultSizeMode()), "file size measurement: logical or allocated")
 	demo := flags.Bool("demo", false, "show clearly labeled synthetic metadata")
+	fileDemo := flags.Bool("file-demo", false, "show the original file and volume bars")
+	style := flags.String("style", string(render.HalfBlock), "map style: half-block, ascii, or braille")
+	seed := flags.Uint64("seed", 42, "world seed")
+	geometry := flags.String("geometry", "grow", "map generator: grow or voronoi")
+	preview := flags.String("preview", "", "print one synthetic ANSI frame at WIDTHxHEIGHT and exit")
 	list := flags.Bool("list", false, "list local volumes and exit using plain text")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -44,6 +50,28 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (err error) 
 	mode := backend.SizeMode(*size)
 	if mode != backend.Logical && mode != backend.Allocated {
 		return errors.New("size must be logical or allocated")
+	}
+	switch render.MapStyle(*style) {
+	case render.HalfBlock, render.ASCII, render.Braille:
+	default:
+		return errors.New("style must be half-block, ascii, or braille")
+	}
+	if *geometry != "grow" && *geometry != "voronoi" {
+		return errors.New("geometry must be grow or voronoi")
+	}
+	options := frontend.Options{Demo: *demo, FileDemo: *fileDemo, Style: render.MapStyle(*style),
+		Seed: *seed, Voronoi: *geometry == "voronoi"}
+	if *preview != "" {
+		if *list {
+			return errors.New("preview and list are separate modes")
+		}
+		w, h, found := strings.Cut(*preview, "x")
+		width, wErr := strconv.Atoi(w)
+		height, hErr := strconv.Atoi(h)
+		if !found || wErr != nil || hErr != nil || width < 40 || width > 320 || height < 10 || height > 120 {
+			return errors.New("preview must be WIDTHxHEIGHT between 40x10 and 320x120")
+		}
+		return frontend.Preview(out, width, height, mode, options)
 	}
 	if *list {
 		volumes, err := frontend.List(ctx, *demo)
@@ -76,5 +104,5 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (err error) 
 		return fmt.Errorf("open terminal (use --list for plain text): %w", err)
 	}
 	defer func() { err = errors.Join(err, t.Close()) }()
-	return frontend.Run(ctx, t, out, mode, *demo)
+	return frontend.Run(ctx, t, out, mode, options)
 }

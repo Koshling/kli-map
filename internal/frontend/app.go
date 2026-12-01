@@ -1,4 +1,4 @@
-// Package frontend connects metadata snapshots to the temporary map.
+// Package frontend connects metadata snapshots to the atlas.
 package frontend
 
 import (
@@ -18,6 +18,7 @@ const (
 	discover jobKind = iota
 	scan
 	detail
+	scanRoot
 )
 
 type request struct {
@@ -48,6 +49,7 @@ type app struct {
 	result        <-chan result
 	cancel        context.CancelFunc
 	discard       bool
+	atlas         *atlasState
 }
 
 func List(ctx context.Context, demo bool) ([]backend.Volume, error) {
@@ -57,8 +59,11 @@ func List(ctx context.Context, demo bool) ([]backend.Volume, error) {
 	return backend.Volumes(ctx)
 }
 
-func Run(ctx context.Context, terminalSession *terminal.Session, out io.Writer, mode backend.SizeMode, demo bool) error {
-	a := app{mode: mode, demo: demo, pending: &request{kind: discover}}
+func Run(ctx context.Context, terminalSession *terminal.Session, out io.Writer, mode backend.SizeMode, options Options) error {
+	a := app{mode: mode, demo: options.Demo, pending: &request{kind: discover}}
+	if !options.FileDemo {
+		a.atlas = newAtlas(options)
+	}
 	resize := time.NewTicker(250 * time.Millisecond)
 	defer resize.Stop()
 	var animation *time.Ticker
@@ -143,7 +148,7 @@ func (a *app) start(parent context.Context) {
 		switch req.kind {
 		case discover:
 			final.volumes, final.err = List(ctx, demo)
-		case scan:
+		case scan, scanRoot:
 			var view backend.Snapshot
 			if demo {
 				view = backend.DemoScan(req.volume, req.id, mode)
@@ -183,6 +188,12 @@ func (a *app) accept(r result) {
 	if stale {
 		return
 	}
+	if a.atlas != nil && !r.final && r.view != nil {
+		// Provisional sizes would repeatedly move boundaries and locators.
+		// Keep the latest progress for status and explicit cancellation.
+		a.atlas.progress = r.view
+		return
+	}
 	if r.err != nil {
 		a.message = r.err.Error()
 	}
@@ -194,18 +205,41 @@ func (a *app) accept(r result) {
 		}
 		old := a.selectedID()
 		a.volumes = r.volumes
+		if a.atlas != nil {
+			a.atlas.refresh(r.volumes)
+		}
 		if v, ok := a.volume(a.target.Volume); ok {
 			a.queue(request{kind: scan, volume: v, id: a.target})
 		} else if a.target.Volume != "" {
 			a.target, a.index, a.offset = backend.ID{}, 0, 0
+			if a.atlas != nil {
+				a.atlas.path = nil
+			}
 			a.message = "Selected volume is no longer available"
+			a.nextRoot()
 		} else {
 			a.restoreSelection(old)
+			a.nextRoot()
+		}
+	case scanRoot:
+		if r.view != nil {
+			a.atlas.save(*r.view)
+		}
+		if r.final {
+			a.atlas.finishRoot(a.job.id)
+			a.nextRoot()
 		}
 	case scan:
 		if r.view != nil {
 			old := a.selectedID()
 			a.view = *r.view
+			if a.atlas != nil {
+				a.atlas.save(a.view)
+				a.atlas.finishRoot(a.job.id)
+				if r.final && a.demo {
+					a.demoProvinces(a.job.volume)
+				}
+			}
 			a.restoreSelection(old)
 		}
 	case detail:
@@ -213,10 +247,16 @@ func (a *app) accept(r result) {
 			a.file = r.file
 		}
 	}
+	if a.atlas != nil {
+		a.atlas.progress = nil
+	}
 }
 
 func (a *app) stop() {
 	a.pending = nil
+	if a.atlas != nil {
+		a.atlas.progress = nil
+	}
 	if a.cancel != nil {
 		a.cancel()
 		a.discard = true
@@ -232,6 +272,17 @@ func (a *app) queue(r request) {
 func (a *app) open(v backend.Volume, id backend.ID) {
 	a.target = id
 	a.index, a.offset, a.file = 0, 0, nil
+	if a.atlas != nil {
+		a.atlas.frame = nil
+		if view, ok := a.atlas.snapshots[id]; ok && !a.atlas.rootWaiting(id) && (view.Current.State == backend.Complete || view.Current.State == backend.Partial || view.Current.State == backend.Unavailable) {
+			a.stop()
+			a.view, a.message = view, ""
+			if a.demo {
+				a.demoProvinces(v)
+			}
+			return
+		}
+	}
 	name := v.Name
 	if id.Path != "" {
 		name = id.Path
@@ -283,6 +334,14 @@ func (a *app) restoreSelection(id backend.ID) {
 }
 
 func (a *app) key(key rune) bool {
+	if a.atlas != nil {
+		switch key {
+		case terminal.Left:
+			key = terminal.Up
+		case terminal.Right:
+			key = terminal.Down
+		}
+	}
 	switch key {
 	case terminal.Up, 'k', 'K':
 		a.index = max(0, a.index-1)
@@ -297,6 +356,10 @@ func (a *app) key(key rune) bool {
 			return false
 		}
 		if a.target.Volume == "" || a.view.Children[a.index].Kind == backend.Directory {
+			if a.atlas != nil {
+				shape := a.atlasFrame().groups[id]
+				a.atlas.path = append(a.atlas.path, enlarged(shape))
+			}
 			a.open(v, id)
 		} else if a.view.Children[a.index].Kind == backend.File {
 			// A new metadata request would interrupt the current aggregate.
@@ -312,15 +375,12 @@ func (a *app) key(key rune) bool {
 		a.queue(request{kind: discover})
 	case 27:
 		if a.busy() {
-			a.stop()
-			if a.view.Current.State == backend.Scanning {
-				a.view.Current.State = backend.Canceled
-				for i := range a.view.Children {
-					if a.view.Children[i].State == backend.Scanning {
-						a.view.Children[i].State = backend.Canceled
-					}
-				}
+			if a.atlas != nil {
+				a.cancelAtlas()
+			} else if a.view.Current.State == backend.Scanning {
+				markCanceled(&a.view)
 			}
+			a.stop()
 			a.message = "Canceled"
 			break
 		}
@@ -328,7 +388,7 @@ func (a *app) key(key rune) bool {
 	case terminal.Left, 8, 127:
 		a.back()
 	default:
-		return false
+		return a.atlasKey(key)
 	}
 	return true
 }
@@ -342,15 +402,21 @@ func (a *app) back() {
 		return
 	}
 	old := a.target
+	if a.atlas != nil {
+		a.atlas.path = a.atlas.path[:len(a.atlas.path)-1]
+		a.atlas.frame = nil
+	}
 	if old.Path == "" {
 		a.stop()
 		a.target, a.file, a.view = backend.ID{}, nil, backend.Snapshot{}
 		a.message = ""
 		a.index, a.offset = 0, 0
 		a.restoreSelection(old)
+		a.nextRoot()
 		return
 	}
 	if v, ok := a.volume(old.Volume); ok {
 		a.open(v, old.Parent())
+		a.restoreSelection(old)
 	}
 }
