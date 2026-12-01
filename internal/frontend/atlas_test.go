@@ -67,7 +67,7 @@ func TestAtlasSizesStylesAndNavigation(t *testing.T) {
 	a := demoAtlas(false)
 	a.volumes[0].Name = "East\x1b]40\a日本"
 	f := a.atlasFrame()
-	for i, glyphs := range []string{"▀▄█", "abcd", "⣿"} {
+	for i, glyphs := range []string{"▀▄█", "|~=", "⠉⢕⡚⢥⡩⢖⣛⠒⢪"} {
 		for _, size := range [][2]int{{80, 24}, {120, 30}, {160, 50}, {240, 66}} {
 			rows := a.rows(size[0], size[1], 0)
 			if len(rows) != size[1] || !strings.Contains(rows[0], "SYNTHETIC DEMO") || !strings.Contains(rows[len(rows)-1], "Q quit") {
@@ -502,4 +502,24 @@ func BenchmarkAtlasFrame(b *testing.B) {
 			a.rows(120+40*(i%2), 30+20*(i%2), 0)
 		}
 	})
+}
+
+func TestDeviceChangesDuringSurvey(t *testing.T) {
+	a := demoAtlas(false)
+	a.target = a.volumes[0].Root()
+	a.job = request{kind: scan, id: a.target}
+	a.result = make(chan result)
+	canceled := false
+	a.cancel = func() { canceled = true }
+	if a.updateDevices(a.volumes) {
+		t.Fatal("unchanged volumes invalidated frame")
+	}
+	if !a.updateDevices(a.volumes[1:]) || !canceled || a.target.Volume != "" {
+		t.Fatal("removed device remained active")
+	}
+	for id := range a.atlas.snapshots {
+		if id.Volume == a.job.id.Volume {
+			t.Fatal("removed device snapshot retained")
+		}
+	}
 }

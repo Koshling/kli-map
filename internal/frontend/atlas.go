@@ -3,14 +3,17 @@ package frontend
 import (
 	"hash/fnv"
 	"math"
+	"math/bits"
 	"slices"
 	"sort"
+	"time"
 
 	"kli-map/internal/backend"
 	"kli-map/internal/render"
 )
 
 type Options struct {
+	Refresh        time.Duration
 	Demo, FileDemo bool
 	Seed           uint64
 	Style          render.MapStyle
@@ -45,10 +48,15 @@ type mapShape [mapCells / 64]uint64
 
 func (s *mapShape) add(p int) { s[p/64] |= 1 << (p % 64) }
 func (s mapShape) cells() []int {
-	var cells []int
-	for i := range mapCells {
-		if s[i/64]&(1<<(i%64)) != 0 {
-			cells = append(cells, i)
+	size := 0
+	for _, word := range s {
+		size += bits.OnesCount64(word)
+	}
+	cells := make([]int, 0, size)
+	for i, word := range s {
+		for word != 0 {
+			cells = append(cells, 64*i+bits.TrailingZeros64(word))
+			word &= word - 1
 		}
 	}
 	return cells

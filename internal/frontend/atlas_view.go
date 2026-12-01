@@ -11,7 +11,7 @@ import (
 )
 
 func (a *app) nextRoot() {
-	if a.atlas == nil || a.target.Volume != "" {
+	if a.atlas == nil {
 		return
 	}
 	if len(a.atlas.rootQueue) != 0 {
@@ -99,7 +99,7 @@ func (a *app) picture(f *atlasFrame) render.Map {
 		}
 		return f.surface[y*mapWidth+x]
 	}
-	m := render.Map{Bounds: f.fit, Sample: func(x, y int) uint8 {
+	m := render.Map{Monochrome: a.atlas.options.NoColor, Bounds: f.fit, Sample: func(x, y int) uint8 {
 		i := index(x, y)
 		if i == 0 {
 			return 0
@@ -190,6 +190,12 @@ func (a *app) atlasRows(width, height int, phase int) []string {
 		}
 		heading = level + " / " + a.heading(phase)
 		status = a.view.Current.State.String() + " / " + status
+		if !a.view.SurveyedAt.IsZero() {
+			status += " / " + a.view.SurveyedAt.Local().Format("15:04:05")
+		}
+		if a.view.Limited {
+			status += " / largest entries"
+		}
 		if a.busy() && (a.pending != nil && a.pending.kind != detail || a.result != nil && !a.discard && a.job.kind == scan) {
 			status = "Surveying / " + string(a.mode)
 		}

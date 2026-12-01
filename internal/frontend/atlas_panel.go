@@ -31,6 +31,13 @@ func (a *app) openInspector(id backend.ID) {
 func (a *app) inspectorLines() []string {
 	id := a.atlas.ui.inspected
 	if id.Volume == "" {
+		if a.atlas.options.NoColor {
+			surface := ". free   ? unknown   , unattributed"
+			if a.atlas.options.Style == "braille" {
+				surface = "⠉ free   ⣛ unknown   ⠒ unattributed"
+			}
+			return []string{"Political atlas", surface, "Textures mark territories; blank cells are water", "* locator   # shared locator cell   + cursor", "File measurement: " + string(a.mode)}
+		}
 		return []string{
 			"Political atlas", "Colors mark political territories", "White land: confirmed free space",
 			"Red: Terra Incognita · Gray: unattributed or grouped", "Terminal background: water",
