@@ -75,9 +75,9 @@ type Projection struct {
 
 type pen struct{ foreground, background uint8 }
 
-var ink = [...]string{"39", "97", "36", "32", "33", "35", "31", "34", "91", "90", "96"}
-var paper = [...]string{"49", "107", "46", "42", "43", "45", "41", "44", "101", "100", "106"}
-var shades = [...]rune{' ', '.', ':', '/', '=', '\\', '+', '~', '?', ',', '*'}
+var ink = [...]string{"39", "97", "36", "32", "33", "35", "31", "34", "91", "90", "96", "37"}
+var paper = [...]string{"49", "107", "46", "42", "43", "45", "41", "44", "101", "100", "106", "47"}
+var shades = [...]rune{' ', '.', ':', '/', '=', '\\', '+', '~', '?', ',', '*', ';'}
 
 func (m Map) Rows(width, height int, style MapStyle) []string {
 	return m.Project(width, height, style, 0).Rows(-1, -1, 0, false)
@@ -332,7 +332,7 @@ func (p *Projection) row(y, cursorX, selected int, light bool) string {
 			case Braille:
 				glyph, stylePen = braille(colors)
 				if glyph == '\u28ff' && stylePen.background == 0 {
-					masks := [...]rune{0, 0x09, 0x95, 0xaa, 0x5a, 0xa5, 0x69, 0x96, 0xdb, 0x12, 0xff}
+					masks := [...]rune{0, 0x09, 0x95, 0xaa, 0x5a, 0xa5, 0x69, 0x96, 0xdb, 0x12, 0xff, 0x33}
 					glyph = 0x2800 + masks[stylePen.foreground]
 				}
 			default:

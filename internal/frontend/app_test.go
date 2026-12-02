@@ -1,6 +1,8 @@
 package frontend
 
 import (
+	"io"
+	"kli-map/internal/terminal"
 	"regexp"
 	"strings"
 	"testing"
@@ -79,5 +81,20 @@ func TestLayoutAtResizeAndControlCharacters(t *testing.T) {
 	}
 	if !strings.Contains(a.rows(80, 24, 0)[0], "SYNTHETIC DEMO") {
 		t.Fatal("synthetic marker missing")
+	}
+}
+
+func TestRunExitAndInputClosure(t *testing.T) {
+	for _, key := range []rune{'q', 3, 0} {
+		events := make(chan terminal.Event, 1)
+		if key != 0 {
+			events <- terminal.Event{Key: key}
+		}
+		close(events)
+		session := &terminal.Session{Events: events, Size: func() (int, int, error) { return 80, 24, nil }}
+		err := Run(t.Context(), session, io.Discard, backend.Logical, Options{Demo: true})
+		if (err != nil) != (key == 0) {
+			t.Fatalf("key %d: %v", key, err)
+		}
 	}
 }

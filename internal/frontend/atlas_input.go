@@ -37,6 +37,8 @@ type atlasUI struct {
 	query      string
 	results    []backend.Territory
 	choice     int
+	searched   bool
+	found      backend.Territory
 	scroll     int
 	inspected  backend.ID
 	infoLines  []string
@@ -79,6 +81,9 @@ func (a *app) atlasTerritory(id backend.ID) (backend.Territory, bool) {
 	if view, ok := a.atlas.snapshot(id); ok {
 		return view.Current, true
 	}
+	if node := a.atlas.ui.found; node.ID == id && id.Volume != "" {
+		return node, true
+	}
 	return backend.Territory{}, false
 }
 
@@ -100,11 +105,22 @@ func (a *app) rebuildAtlasPath() {
 	var view backend.Snapshot
 	for _, id := range ancestry {
 		frame := m.build(a.volumes, parent, view)
-		m.path = append(m.path, enlarged(frame.groups[id]))
+		m.descend(frame, id)
 		parent = id
 		view, _ = m.snapshot(id)
 		view.Current.ID = id
 	}
+}
+
+func (m *atlasState) descend(frame *atlasFrame, id backend.ID) {
+	shape, ok := frame.groups[id]
+	if !ok && len(m.path) > 0 {
+		// A bounded parent snapshot may lack a child polygon. Explore inside
+		// the nearest known silhouette until a more detailed shape is available.
+		m.path = append(m.path, m.path[len(m.path)-1])
+		return
+	}
+	m.path = append(m.path, enlarged(shape))
 }
 
 func (a *app) landIndex(id backend.ID) int {
@@ -216,11 +232,15 @@ func (a *app) pointer(e terminal.Event) bool {
 	if a.atlas == nil || a.atlas.ui.panel != panelNone {
 		return false
 	}
+	p := a.atlas.ui.projection
+	if p == nil || e.X < 0 || e.X >= p.Width || e.Y < 3 || e.Y >= 3+p.Height {
+		return false
+	}
 	a.atlas.ui.oldMap = nil
 	switch e.Pointer {
 	case terminal.ZoomOut:
 		return a.atlasNavigateBack()
-	case terminal.ZoomIn:
+	case terminal.Select, terminal.ZoomIn:
 		a.aim(e.X, e.Y-3, false)
 		return a.enterAtlas() || a.atlas.ui.projection != nil
 	case terminal.Inspect:
@@ -228,7 +248,7 @@ func (a *app) pointer(e terminal.Event) bool {
 		a.openInspector(a.selectedID())
 		return true
 	default:
-		return a.aim(e.X, e.Y-3, e.Pointer == terminal.Select)
+		return a.aim(e.X, e.Y-3, false)
 	}
 }
 
@@ -321,7 +341,7 @@ func (a *app) navigateAtlas(id, focus backend.ID) bool {
 	case a.target.Volume != "" && a.target.Parent() == id && len(m.path) > 1 && !m.pathDirty:
 		m.path = m.path[:len(m.path)-1]
 	case (id.Path != "" && id.Parent() == a.target || id.Path == "" && a.target.Volume == "") && !m.pathDirty:
-		m.path = append(m.path, enlarged(a.atlasFrame().groups[id]))
+		m.descend(a.atlasFrame(), id)
 	default:
 		m.pathDirty = true
 	}
@@ -347,10 +367,12 @@ func (a *app) atlasNavigateBack() bool {
 	m.ui.beginTransition(m.options.NoAnimation)
 	m.ui.refresh = backend.ID{}
 	m.ui.selected = old
-	a.stop()
+	a.stopNavigationJob()
 	a.target, a.view, a.file, a.message = backend.ID{}, backend.Snapshot{}, nil, ""
 	m.path, m.frame = nil, nil
-	a.nextRoot()
+	if !a.busy() {
+		a.nextRoot()
+	}
 	return true
 }
 
@@ -386,6 +408,10 @@ func (u *atlasUI) animate(rows []string) []string {
 func (a *app) panelInput(key rune) bool {
 	u := &a.atlas.ui
 	if key == 27 || u.panel != panelSeed && u.panel != panelSearch && (key == 8 || key == 127 || key == 'k' || key == 'K') {
+		if u.panel == panelSearch && (a.pending != nil && a.pending.kind == findChildren || a.result != nil && a.job.kind == findChildren) {
+			a.stop()
+			a.nextRoot()
+		}
 		u.panel = panelNone
 		u.infoLines = nil
 		return true
@@ -402,6 +428,18 @@ func (a *app) panelInput(key rune) bool {
 		}
 	case panelSearch:
 		switch key {
+		case '\t':
+			if !a.canFindChildren() {
+				return false
+			}
+			if a.busy() {
+				a.message = "Wait for the survey or cancel it first"
+				return true
+			}
+			v, _ := a.volume(a.target.Volume)
+			a.queue(request{kind: findChildren, id: a.target, volume: v, query: u.query})
+			u.searched = false
+
 		case terminal.Up:
 			u.choice = max(0, u.choice-1)
 		case terminal.Down:
@@ -409,6 +447,7 @@ func (a *app) panelInput(key rune) bool {
 		case '\r', '\n':
 			if u.choice < len(u.results) {
 				node := u.results[u.choice]
+				u.found = node
 				u.panel = panelNone
 				if node.Kind == backend.Directory && node.State != backend.Unavailable {
 					a.navigateAtlas(node.ID, backend.ID{})

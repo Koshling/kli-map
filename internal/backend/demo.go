@@ -54,6 +54,12 @@ func DemoScan(v Volume, target ID, mode SizeMode) Snapshot {
 			ID: target.child(child.name), Parent: target, Name: child.name, Kind: child.kind, State: child.state, Bytes: child.bytes,
 		})
 	}
+	out.ChildCount = len(out.Children)
+	for _, child := range out.Children {
+		if child.State == Unavailable {
+			out.UnavailableChildren++
+		}
+	}
 	out.Visited = uint64(len(out.Children))
 	if n.state == Partial || n.state == Unavailable {
 		out.Issues, out.Issue = 1, "Simulated access denied"

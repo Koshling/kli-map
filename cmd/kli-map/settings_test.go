@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,5 +26,27 @@ func TestSeedSettings(t *testing.T) {
 	}
 	if seed := loadSeed(filename, 42); seed != 42 {
 		t.Fatal("oversized seed file should use the default")
+	}
+}
+
+func TestSyntheticLaunchModes(t *testing.T) {
+	var out, diagnostics bytes.Buffer
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--preview=80x24", "--no-color"}, "KLI / MAP"},
+		{[]string{"--preview=80x24", "--file-demo", "--no-color"}, "KLI-MAP"},
+		{[]string{"--demo", "--list"}, "SYNTHETIC DEMO"},
+	} {
+		out.Reset()
+		if err := run(t.Context(), tc.args, &out, &diagnostics); err != nil || !strings.Contains(out.String(), tc.want) || strings.Contains(out.String(), "\x1b") {
+			t.Fatalf("launch %v: %v", tc.args, err)
+		}
+	}
+	for _, args := range [][]string{{"--geometry=invalid"}, {"--size=invalid"}, {"--refresh=29s"}, {"--preview=4x2"}, {"--style=invalid"}, {"--preview=80x24", "--list"}} {
+		if err := run(t.Context(), args, &out, &diagnostics); err == nil {
+			t.Errorf("accepted %v", args)
+		}
 	}
 }

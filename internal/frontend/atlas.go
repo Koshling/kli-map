@@ -31,6 +31,7 @@ const (
 	freeLand
 	unknownLand
 	unattributed
+	grouped
 )
 
 type land struct {
@@ -170,6 +171,8 @@ func unknownState(state backend.State) bool {
 // measured by Scan. An oversubscribed slice is scaled into occupied land only.
 func territoryWeights(view backend.Snapshot, v backend.Volume, root, used bool) []land {
 	var children []land
+	omitted := view.Current.Bytes
+	retainedUnavailable := 0
 	var measured float64
 	unknown := 0
 	for _, child := range view.Children {
@@ -178,12 +181,25 @@ func territoryWeights(view backend.Snapshot, v backend.Volume, root, used bool) 
 			kind = unknownLand
 			unknown++
 		}
+		if child.State == backend.Unavailable {
+			retainedUnavailable++
+		}
 		weight := float64(child.Bytes)
 		if child.State == backend.Excluded {
 			weight = 0
+		} else {
+			omitted -= min(omitted, child.Bytes)
 		}
 		measured += weight
 		children = append(children, land{id: child.ID, kind: kind, weight: weight})
+	}
+	if view.Limited && omitted > 0 {
+		children = append(children, land{id: view.Current.ID, kind: grouped, weight: float64(omitted)})
+		measured += float64(omitted)
+	}
+	if view.UnavailableChildren > retainedUnavailable || unknown == 0 && viewSeen(view) && unknownState(view.Current.State) {
+		children = append(children, land{id: view.Current.ID, kind: unknownLand})
+		unknown++
 	}
 	base := measured
 	occupied, reliable := v.Space.Used()
@@ -225,10 +241,6 @@ func territoryWeights(view backend.Snapshot, v backend.Volume, root, used bool) 
 		}
 	} else if attributed == 0 {
 		children = append(children, land{id: view.Current.ID, kind: background, weight: 1})
-	} else if view.Limited && attributed < float64(view.Current.Bytes) {
-		children = append(children, land{id: view.Current.ID, kind: unattributed, weight: float64(view.Current.Bytes) - attributed})
-	} else if unknownState(view.Current.State) && unknown == 0 {
-		children = append(children, land{id: view.Current.ID, kind: unknownLand, weight: attributed * .025})
 	}
 	if root && reliable && occupied == 0 && (used || v.Space.Total == 0) {
 		children = append(children, land{id: view.Current.ID, kind: unattributed, weight: 1})
@@ -257,7 +269,7 @@ func limitSites(regions []land, parent backend.ID) ([]land, []land) {
 	})
 	kept := make([]land, 0, min(len(regions), maxSites))
 	var marked []land
-	rest := [2]land{{id: parent, kind: unattributed}, {id: parent, kind: unknownLand}}
+	rest := [2]land{{id: parent, kind: grouped}, {id: parent, kind: unknownLand}}
 	for _, r := range regions {
 		if r.weight > 0 && (r.id == parent || len(kept) < maxSites-5) {
 			kept = append(kept, r)
@@ -317,7 +329,9 @@ func (m *atlasState) build(volumes []backend.Volume, target backend.ID, view bac
 		}
 		for _, v := range volumes {
 			if v.ID == target.Volume {
-				b.partition(shape.cells(), view, v, true, true)
+				cells := shape.cells()
+				b.politicalField(cells, v)
+				b.partition(cells, view, v, true, true)
 				break
 			}
 		}
@@ -380,7 +394,18 @@ func (b *atlasBuilder) world(volumes []backend.Volume) {
 		if !found {
 			view.Current.ID = v.Root()
 		}
+		b.politicalField(parts[i], v)
 		b.partition(parts[i], view, v, true, false)
+	}
+}
+
+// The coast uses the full warp. Each continent then blends its disjoint
+// cells toward straight coordinates once, including all nested provinces.
+func (b *atlasBuilder) politicalField(cells []int, v backend.Volume) {
+	strength := .14 + .55*unit(territorySeed(b.options.Seed, v.Root(), political))
+	for _, p := range cells {
+		x, y := float64(p%mapWidth), float64(p/mapWidth)
+		b.field[p] = point{x + strength*(b.field[p].x-x), y + strength*(b.field[p].y-y)}
 	}
 }
 
@@ -478,6 +503,8 @@ func colorRegions(regions []land, owners, cells []int, seed uint64) {
 			r.color = 8
 		case unattributed:
 			r.color = 9
+		case grouped:
+			r.color = 11
 		default:
 			var forbidden uint16
 			for j, other := range regions[:i] {

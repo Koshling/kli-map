@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"container/heap"
 	"os"
+	"slices"
 )
 
 // Mutable hard-link contributions stay in fixed slots until the survey ends.
@@ -79,7 +80,7 @@ func (s *traversal) surveyPreview(dir *os.File, child int) error {
 	err := s.each(dir, func(e entry) {
 		s.linkedEntry = false
 		s.sub = len(view.Children)
-		view.Children = append(view.Children, Territory{ID: parent.ID.child(e.name), Parent: parent.ID, Name: e.name, Kind: e.kind})
+		view.Children = append(view.Children, Territory{Name: e.name, Kind: e.kind})
 		issues := s.snapshot.Issues
 		kind, err := s.visit(dir, e, child, 2)
 		node := &view.Children[s.sub]
@@ -97,30 +98,26 @@ func (s *traversal) surveyPreview(dir *os.File, child int) error {
 			stable.keep(view, s.sub, previewEntries)
 		}
 	})
-	s.active, s.sub = nil, -1
-	if s.linkedDirectory {
-		s.pinned[child] = view
-	} else {
-		s.keepPreview(child, view)
-	}
+	s.sub = -1
 	return err
 }
 
-func (s *traversal) keepPreview(child int, view *Snapshot) {
-	if len(s.previews) == previewDirectories {
-		smallest := child
-		for i := range s.previews {
-			a, b := s.snapshot.Children[i], s.snapshot.Children[smallest]
-			if a.Bytes < b.Bytes || a.Bytes == b.Bytes && a.Name > b.Name {
-				smallest = i
-			}
-		}
-		if smallest == child {
-			return
-		}
-		delete(s.previews, smallest)
+// Directory summaries compete only with other directories. Stable summaries
+// own their metadata even after the corresponding root heap slot is reused.
+func (s *traversal) keepPreview(view Snapshot) {
+	if len(s.previews) < previewDirectories {
+		s.previews = append(s.previews, view)
+		return
 	}
-	s.previews[child] = view
+	worst := 0
+	for i := range s.previews {
+		if rank(s.previews[i].Current, s.previews[worst].Current) > 0 {
+			worst = i
+		}
+	}
+	if rank(view.Current, s.previews[worst].Current) < 0 {
+		s.previews[worst] = view
+	}
 }
 
 func (s *traversal) adjustPreview(child, sub int, bytes uint64, add bool) {
@@ -129,10 +126,7 @@ func (s *traversal) adjustPreview(child, sub int, bytes uint64, add bool) {
 	}
 	view := s.active
 	if view == nil || view.Current.ID != s.snapshot.Children[child].ID {
-		view = s.previews[child]
-		if view == nil {
-			view = s.pinned[child]
-		}
+		view = s.pinned[child]
 	}
 	if view != nil {
 		if add {
@@ -145,22 +139,24 @@ func (s *traversal) adjustPreview(child, sub int, bytes uint64, add bool) {
 
 func (s *traversal) finishPreviews() []Snapshot {
 	for child, view := range s.pinned {
-		s.keepPreview(child, view)
+		view.Current = s.snapshot.Children[child]
+		s.keepPreview(*view)
 	}
-	if len(s.previews) == 0 {
-		return nil
-	}
-	previews := make([]Snapshot, 0, len(s.previews))
-	for i := range s.snapshot.Children {
-		if view := s.previews[i]; view != nil {
-			view.SurveyedAt = s.snapshot.SurveyedAt
-			view.Current = s.snapshot.Children[i]
-			limitChildren(view, previewEntries)
-			orderChildren(view.Children)
-			previews = append(previews, *view)
+	for i := range s.previews {
+		view := &s.previews[i]
+		view.SurveyedAt = s.snapshot.SurveyedAt
+		limitChildren(view, previewEntries)
+		// The traversal ranks entries by name and size. Fill in their paths
+		// only after both the entries and the directory have been retained.
+		for j := range view.Children {
+			child := &view.Children[j]
+			child.Parent = view.Current.ID
+			child.ID = view.Current.ID.child(child.Name)
 		}
+		orderChildren(view.Children)
 	}
-	return previews
+	slices.SortFunc(s.previews, func(a, b Snapshot) int { return cmp.Compare(a.Current.Name, b.Current.Name) })
+	return s.previews
 }
 
 func DemoScanAtlas(v Volume, target ID, mode SizeMode) Snapshot {

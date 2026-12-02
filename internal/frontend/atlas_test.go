@@ -170,9 +170,14 @@ func TestAtlasSpatialArrowsAndMouse(t *testing.T) {
 	if a.selectedID() != archive || a.busy() {
 		t.Fatalf("hover landed on %v", a.selectedID())
 	}
-	a.pointer(terminal.Event{Pointer: terminal.ZoomIn, X: x, Y: y + 3})
+	a.pointer(terminal.Event{Pointer: terminal.Inspect, X: x, Y: y + 3})
+	if u.panel != panelInfo || u.inspected != archive || a.target.Volume != "" {
+		t.Fatal("right click did not inspect the pointed country")
+	}
+	a.key(27)
+	a.pointer(terminal.Event{Pointer: terminal.Select, X: x, Y: y + 3})
 	if a.target != archive {
-		t.Fatal("wheel did not enter the visible country")
+		t.Fatal("left click did not enter the visible country")
 	}
 	a.key(8)
 	if a.target != a.volumes[0].Root() {
@@ -540,5 +545,172 @@ func TestOpenReusesOnlyCompleteLeafPreview(t *testing.T) {
 		if (a.pending != nil) != tc.wantScan || a.view.Current.ID != id {
 			t.Fatalf("leaf=%t limited=%t pending=%v", tc.leaf, tc.limited, a.pending)
 		}
+	}
+}
+
+func TestLimitedSurveyAreas(t *testing.T) {
+	v := backend.Volume{ID: "disk", Space: backend.Capacity{Known: true, Total: 120, Free: 20}}
+	view := backend.Snapshot{Current: backend.Territory{ID: v.Root(), Bytes: 150, State: backend.Complete}, Limited: true, Children: []backend.Territory{{ID: backend.ID{Volume: v.ID, Path: "retained"}, State: backend.Complete, Bytes: 90}}}
+	for _, mode := range []backend.SizeMode{backend.Logical, backend.Allocated} {
+		view.Mode = mode
+		for _, root := range []bool{false, true} {
+			weights := territoryWeights(view, v, root, false)
+			want := 90.0
+			if root {
+				want = 60
+			}
+			if weights[0].weight != want {
+				t.Errorf("%s root=%t retained=%g want %g", mode, root, weights[0].weight, want)
+			}
+		}
+	}
+	v.Space.Total = 220
+	weights := territoryWeights(view, v, true, false)
+	totals := map[landKind]float64{}
+	for _, r := range weights {
+		totals[r.kind] += r.weight
+	}
+	if totals[political] != 90 || totals[grouped] != 60 || totals[unattributed] != 50 || totals[freeLand] != 20 {
+		t.Fatalf("unexpected root balance: %v", totals)
+	}
+	view.Current.State = backend.Partial
+	view.UnavailableChildren = 3
+	if !slices.ContainsFunc(territoryWeights(view, v, true, false), func(l land) bool { return l.kind == unknownLand && l.weight > 0 }) {
+		t.Error("omitted inaccessible entries lost")
+	}
+}
+
+func TestMountChangesAndLookupQueue(t *testing.T) {
+	a := demoAtlas(false)
+	v := a.volumes[0]
+	volumes := slices.Clone(a.volumes)
+	volumes[0].Space.Free--
+	if a.updateDevices(volumes) {
+		t.Fatal("free space change queued a scan")
+	}
+	volumes[0].Mounts = []string{"/changed"}
+	a.pending = &request{kind: detail, id: v.Root(), volume: v}
+	if !a.updateDevices(volumes) || a.pending == nil || a.pending.kind != scanRoot || !a.pending.volume.SameMount(volumes[0]) {
+		t.Fatal("changed mount did not replace pending metadata request")
+	}
+	a.target = v.Root()
+	a.atlas.ui.panel = panelSearch
+	a.atlas.ui.query = "lost"
+	a.pending = nil
+	a.job = request{kind: findChildren, id: a.target, query: "lost"}
+	a.cancel = func() {}
+	hit := backend.Territory{ID: backend.ID{Volume: v.ID, Path: "lost"}, Name: "lost", Kind: backend.Directory}
+	a.accept(result{final: true, hits: []backend.Territory{hit}})
+	if len(a.atlas.ui.results) != 1 || a.atlas.ui.results[0] != hit || a.pending == nil || a.pending.kind != scanRoot {
+		t.Fatal("lookup lost its results or stopped root queue")
+	}
+	a.job = request{kind: detail}
+	a.cancel = func() {}
+	a.pending = nil
+	a.accept(result{final: true})
+	if a.pending == nil || a.pending.kind != scanRoot {
+		t.Fatal("details stopped root queue")
+	}
+}
+
+func TestRepeatedAtlasNavigation(t *testing.T) {
+	a := demoAtlas(false)
+	v := a.volumes[0]
+	id := backend.ID{Volume: v.ID, Path: "Archives"}
+	for i := range 24 {
+		a.setSeed(uint64(i + 1))
+		a.key('s')
+		a.navigateAtlas(id, backend.ID{})
+		for a.pending != nil {
+			a.start(t.Context())
+			receive(t, &a)
+		}
+		a.rows(80+i*4, 24+i, 0)
+		if a.target != id || len(a.atlas.path) != 2 {
+			t.Fatal("lost ancestry")
+		}
+		a.key('k')
+		a.key(27)
+		a.atlasNavigateBack()
+		a.atlasNavigateBack()
+		a.key('r')
+		a.start(t.Context())
+		receive(t, &a)
+		a.key(27)
+		if a.busy() || len(a.atlas.rootQueue) != 0 || a.target.Volume != "" {
+			t.Fatal("refresh cancellation leaked work")
+		}
+	}
+}
+
+func TestNavigationKeepsRootSurvey(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		a := demoAtlas(false)
+		v := a.volumes[0]
+		a.atlas.rootQueue = slices.Clone(a.volumes)
+		a.nextRoot()
+		if active {
+			a.start(t.Context())
+		}
+		pending, running := a.pending, a.result
+		a.navigateAtlas(v.Root(), backend.ID{})
+		if a.target != v.Root() || a.pending != pending || a.result != running || a.discard {
+			t.Fatalf("active=%v: entering the surveyed volume replaced its job", active)
+		}
+		a.atlasNavigateBack()
+		if a.pending != pending || a.result != running || a.discard {
+			t.Fatalf("active=%v: leaving the surveyed volume replaced its job", active)
+		}
+		if !active {
+			a.start(t.Context())
+		}
+		receive(t, &a)
+		if a.pending == nil || a.pending.id != a.volumes[1].Root() {
+			t.Fatal("root queue did not advance")
+		}
+		other := a.pending
+		a.navigateAtlas(v.Root(), backend.ID{})
+		if a.pending != other {
+			t.Fatal("entering a cached continent stopped the other survey")
+		}
+	}
+}
+
+func TestAtlasRefreshReusesFreshLeaf(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		state         backend.State
+		leaf, limited bool
+	}{
+		{"complete", backend.Complete, true, false},
+		{"limited", backend.Complete, true, true},
+		{"non-leaf or linked", backend.Complete, false, false},
+		{"partial", backend.Partial, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := demoAtlas(false)
+			v := a.volumes[0]
+			leaf := backend.ID{Volume: v.ID, Path: "leaf"}
+			child := backend.Territory{ID: backend.ID{Volume: v.ID, Path: "leaf/file"}, Parent: leaf, Kind: backend.File, State: backend.Complete, Bytes: 25}
+			a.target = leaf
+			a.view = backend.Snapshot{Current: backend.Territory{ID: leaf, State: backend.Complete, Bytes: 12}}
+			a.atlas.ui.refresh = leaf
+			a.atlas.rootQueue = slices.Clone(a.volumes)
+			a.job = request{kind: scanRoot, id: v.Root(), volume: v}
+			a.cancel = func() {}
+			root := a.atlas.snapshots[v.Root()]
+			root.Previews = []backend.Snapshot{{Current: backend.Territory{ID: leaf, State: tc.state, Bytes: 25}, Children: []backend.Territory{child}, LeafComplete: tc.leaf, Limited: tc.limited, Mode: a.mode}}
+			a.accept(result{final: true, view: &root})
+			if a.pending == nil {
+				t.Fatal("expected queued work")
+			}
+			if tc.state == backend.Complete && tc.leaf && !tc.limited {
+				if a.view.Current.Bytes != 25 || a.pending.kind != scanRoot || a.pending.id != a.volumes[1].Root() {
+					t.Fatal("fresh leaf was surveyed a second time")
+				}
+			} else if a.pending.kind != scan || a.pending.id != leaf {
+				t.Fatal("incomplete or non-leaf summary must trigger a full survey")
+			}
+		})
 	}
 }
