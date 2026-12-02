@@ -642,3 +642,75 @@ func TestRepeatedAtlasNavigation(t *testing.T) {
 		}
 	}
 }
+
+func TestNavigationKeepsRootSurvey(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		a := demoAtlas(false)
+		v := a.volumes[0]
+		a.atlas.rootQueue = slices.Clone(a.volumes)
+		a.nextRoot()
+		if active {
+			a.start(t.Context())
+		}
+		pending, running := a.pending, a.result
+		a.navigateAtlas(v.Root(), backend.ID{})
+		if a.target != v.Root() || a.pending != pending || a.result != running || a.discard {
+			t.Fatalf("active=%v: entering the surveyed volume replaced its job", active)
+		}
+		a.atlasNavigateBack()
+		if a.pending != pending || a.result != running || a.discard {
+			t.Fatalf("active=%v: leaving the surveyed volume replaced its job", active)
+		}
+		if !active {
+			a.start(t.Context())
+		}
+		receive(t, &a)
+		if a.pending == nil || a.pending.id != a.volumes[1].Root() {
+			t.Fatal("root queue did not advance")
+		}
+		other := a.pending
+		a.navigateAtlas(v.Root(), backend.ID{})
+		if a.pending != other {
+			t.Fatal("entering a cached continent stopped the other survey")
+		}
+	}
+}
+
+func TestAtlasRefreshReusesFreshLeaf(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		state         backend.State
+		leaf, limited bool
+	}{
+		{"complete", backend.Complete, true, false},
+		{"limited", backend.Complete, true, true},
+		{"non-leaf or linked", backend.Complete, false, false},
+		{"partial", backend.Partial, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := demoAtlas(false)
+			v := a.volumes[0]
+			leaf := backend.ID{Volume: v.ID, Path: "leaf"}
+			child := backend.Territory{ID: backend.ID{Volume: v.ID, Path: "leaf/file"}, Parent: leaf, Kind: backend.File, State: backend.Complete, Bytes: 25}
+			a.target = leaf
+			a.view = backend.Snapshot{Current: backend.Territory{ID: leaf, State: backend.Complete, Bytes: 12}}
+			a.atlas.ui.refresh = leaf
+			a.atlas.rootQueue = slices.Clone(a.volumes)
+			a.job = request{kind: scanRoot, id: v.Root(), volume: v}
+			a.cancel = func() {}
+			root := a.atlas.snapshots[v.Root()]
+			root.Previews = []backend.Snapshot{{Current: backend.Territory{ID: leaf, State: tc.state, Bytes: 25}, Children: []backend.Territory{child}, LeafComplete: tc.leaf, Limited: tc.limited, Mode: a.mode}}
+			a.accept(result{final: true, view: &root})
+			if a.pending == nil {
+				t.Fatal("expected queued work")
+			}
+			if tc.state == backend.Complete && tc.leaf && !tc.limited {
+				if a.view.Current.Bytes != 25 || a.pending.kind != scanRoot || a.pending.id != a.volumes[1].Root() {
+					t.Fatal("fresh leaf was surveyed a second time")
+				}
+			} else if a.pending.kind != scan || a.pending.id != leaf {
+				t.Fatal("incomplete or non-leaf summary must trigger a full survey")
+			}
+		})
+	}
+}

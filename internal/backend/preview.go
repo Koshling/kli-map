@@ -80,7 +80,7 @@ func (s *traversal) surveyPreview(dir *os.File, child int) error {
 	err := s.each(dir, func(e entry) {
 		s.linkedEntry = false
 		s.sub = len(view.Children)
-		view.Children = append(view.Children, Territory{ID: parent.ID.child(e.name), Parent: parent.ID, Name: e.name, Kind: e.kind})
+		view.Children = append(view.Children, Territory{Name: e.name, Kind: e.kind})
 		issues := s.snapshot.Issues
 		kind, err := s.visit(dir, e, child, 2)
 		node := &view.Children[s.sub]
@@ -146,6 +146,13 @@ func (s *traversal) finishPreviews() []Snapshot {
 		view := &s.previews[i]
 		view.SurveyedAt = s.snapshot.SurveyedAt
 		limitChildren(view, previewEntries)
+		// The traversal ranks entries by name and size. Fill in their paths
+		// only after both the entries and the directory have been retained.
+		for j := range view.Children {
+			child := &view.Children[j]
+			child.Parent = view.Current.ID
+			child.ID = view.Current.ID.child(child.Name)
+		}
 		orderChildren(view.Children)
 	}
 	slices.SortFunc(s.previews, func(a, b Snapshot) int { return cmp.Compare(a.Current.Name, b.Current.Name) })

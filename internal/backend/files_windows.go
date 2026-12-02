@@ -14,21 +14,26 @@ import (
 var kernel32 = syscall.NewLazyDLL("kernel32.dll")
 var ntdll = syscall.NewLazyDLL("ntdll.dll")
 var ntCreateFile = ntdll.NewProc("NtCreateFile")
+var ntQueryInformationFile = ntdll.NewProc("NtQueryInformationFile")
 var ntStatusToWin32 = ntdll.NewProc("RtlNtStatusToDosError")
 var fileInfoEx = kernel32.NewProc("GetFileInformationByHandleEx")
 
 const (
-	readAttributes   = 0x80
-	listDirectory    = 0x01
-	synchronize      = 0x00100000
-	shareAll         = syscall.FILE_SHARE_READ | syscall.FILE_SHARE_WRITE | syscall.FILE_SHARE_DELETE
-	fileOpen         = 1
-	fileDirectory    = 0x01
-	fileSyncNonalert = 0x20
-	fileNonDirectory = 0x40
-	openReparsePoint = 0x00200000
-	objDontReparse   = 0x1000
-	statusReparse    = 0xc000050b
+	readAttributes         = 0x80
+	listDirectory          = 0x01
+	synchronize            = 0x00100000
+	shareAll               = syscall.FILE_SHARE_READ | syscall.FILE_SHARE_WRITE | syscall.FILE_SHARE_DELETE
+	fileOpen               = 1
+	fileDirectory          = 0x01
+	fileSyncNonalert       = 0x20
+	fileNonDirectory       = 0x40
+	openReparsePoint       = 0x00200000
+	objDontReparse         = 0x1000
+	statusReparse          = 0xc000050b
+	fileStatInformation    = 68
+	statusNotImplemented   = 0xc0000002
+	statusInvalidInfoClass = 0xc0000003
+	statusNotSupported     = 0xc00000bb
 )
 
 type unicodeString struct {
@@ -53,6 +58,37 @@ type fileStandardInfo struct {
 	links                 uint32
 	deletePending         byte
 	directory             byte
+}
+
+// FILE_STAT_INFORMATION combines attributes, allocation and link count.
+type fileStatInfo struct {
+	id, created, accessed, modified, changed       int64
+	allocation, endOfFile                          int64
+	attributes, reparseTag, links, effectiveAccess uint32
+}
+
+type fileInspector struct {
+	legacyAllocation bool
+}
+
+func (r *fileInspector) allocatedInfo(h syscall.Handle) (fileStatInfo, bool) {
+	var data fileStatInfo
+	if r.legacyAllocation {
+		return data, false
+	}
+	var io ioStatusBlock
+	status, _, _ := ntQueryInformationFile.Call(uintptr(h), uintptr(unsafe.Pointer(&io)), uintptr(unsafe.Pointer(&data)), unsafe.Sizeof(data), fileStatInformation)
+	switch uint32(status) {
+	case statusNotImplemented, statusInvalidInfoClass, statusNotSupported:
+		// The entire traversal is restricted to this filesystem. Avoid
+		// repeating a query rejected by the OS or filesystem driver.
+		r.legacyAllocation = true
+	case 0:
+		if io.information == unsafe.Sizeof(data) && data.attributes != 0 && data.links != 0 && data.allocation >= 0 {
+			return data, true
+		}
+	}
+	return data, false
 }
 
 func readEntries(dir *os.File) ([]entry, error) {
@@ -116,7 +152,7 @@ func openWindowsChild(parent *os.File, name string, directory bool) (syscall.Han
 	return handle, nil
 }
 
-func inspect(parent *os.File, name string, directory bool, mode SizeMode) (entryInfo, *os.File, error) {
+func (r *fileInspector) inspect(parent *os.File, name string, directory bool, mode SizeMode, timestamps bool) (entryInfo, *os.File, error) {
 	info := entryInfo{kind: File}
 	if directory {
 		info.kind = Directory
@@ -124,6 +160,18 @@ func inspect(parent *os.File, name string, directory bool, mode SizeMode) (entry
 	h, err := openWindowsChild(parent, name, directory)
 	if err != nil {
 		return info, nil, err
+	}
+	if !directory && mode == Allocated && !timestamps {
+		if data, ok := r.allocatedInfo(h); ok {
+			defer syscall.CloseHandle(h)
+			if data.attributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+				info.kind = Link
+				return info, nil, nil
+			}
+			info.bytes, info.links = uint64(data.allocation), uint64(data.links)
+			err := loadLinkID(h, &info)
+			return info, nil, err
+		}
 	}
 	var base syscall.ByHandleFileInformation
 	if err := syscall.GetFileInformationByHandle(h, &base); err != nil {
@@ -135,10 +183,10 @@ func inspect(parent *os.File, name string, directory bool, mode SizeMode) (entry
 		info.kind = Link
 		return info, nil, nil
 	}
-	if base.CreationTime.HighDateTime != 0 || base.CreationTime.LowDateTime != 0 {
+	if timestamps && (base.CreationTime.HighDateTime != 0 || base.CreationTime.LowDateTime != 0) {
 		info.created = time.Unix(0, base.CreationTime.Nanoseconds())
 	}
-	if base.LastWriteTime.HighDateTime != 0 || base.LastWriteTime.LowDateTime != 0 {
+	if timestamps && (base.LastWriteTime.HighDateTime != 0 || base.LastWriteTime.LowDateTime != 0) {
 		info.modified = time.Unix(0, base.LastWriteTime.Nanoseconds())
 	}
 	if directory {
@@ -159,15 +207,21 @@ func inspect(parent *os.File, name string, directory bool, mode SizeMode) (entry
 		info.bytes = uint64(standard.allocation)
 		info.links = uint64(standard.links)
 	}
-	if info.links > 1 {
-		var id fileID // FILE_ID_INFO consists of a 64-bit volume ID and a 128-bit file ID.
-		ok, _, err := fileInfoEx.Call(uintptr(h), 18, uintptr(unsafe.Pointer(&id)), unsafe.Sizeof(id))
-		if ok == 0 {
-			return info, nil, fmt.Errorf("hard-link identity unavailable: %w", err)
-		}
-		info.id = id
+	err = loadLinkID(h, &info)
+	return info, nil, err
+}
+
+func loadLinkID(h syscall.Handle, info *entryInfo) error {
+	if info.links <= 1 {
+		return nil
 	}
-	return info, nil, nil
+	var id fileID // FILE_ID_INFO consists of a 64-bit volume ID and a 128-bit file ID.
+	ok, _, err := fileInfoEx.Call(uintptr(h), 18, uintptr(unsafe.Pointer(&id)), unsafe.Sizeof(id))
+	if ok == 0 {
+		return fmt.Errorf("hard-link identity unavailable: %w", err)
+	}
+	info.id = id
+	return nil
 }
 
 func openRoot(v Volume) (*os.File, error) {

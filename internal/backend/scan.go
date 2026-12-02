@@ -45,6 +45,7 @@ type traversal struct {
 	pinned                       map[int]*Snapshot
 	ctx                          context.Context
 	snapshot                     Snapshot
+	files                        fileInspector
 	publish                      func(Snapshot)
 	next                         time.Time
 	links                        map[fileID]linkOwner
@@ -194,7 +195,7 @@ func (s *traversal) visit(parent *os.File, e entry, child, depth int) (Kind, err
 		s.progress()
 		return kind, nil
 	}
-	info, dir, err := inspect(parent, e.name, kind == Directory, s.snapshot.Mode)
+	info, dir, err := s.files.inspect(parent, e.name, kind == Directory, s.snapshot.Mode, false)
 	if err != nil {
 		if errors.Is(err, errBoundary) {
 			return Mount, nil
@@ -325,12 +326,13 @@ func openTarget(ctx context.Context, volume Volume, target ID) (*os.File, error)
 	if err != nil || target.Path == "" {
 		return dir, err
 	}
+	var files fileInspector
 	for part := range strings.SplitSeq(target.Path, "/") {
 		if err := ctx.Err(); err != nil {
 			dir.Close()
 			return nil, err
 		}
-		info, next, err := inspect(dir, part, true, Logical)
+		info, next, err := files.inspect(dir, part, true, Logical, false)
 		dir.Close()
 		if err != nil {
 			return nil, err
@@ -359,6 +361,7 @@ func FindChildren(ctx context.Context, volume Volume, target ID, query string, l
 	defer dir.Close()
 	query = strings.ToLower(query)
 	var hits []Territory
+	var files fileInspector
 	for ctx.Err() == nil {
 		batch, readErr := readEntries(dir)
 		for _, e := range batch {
@@ -372,7 +375,7 @@ func FindChildren(ctx context.Context, volume Volume, target ID, query string, l
 			if e.kind == Link || e.kind == Special {
 				node.State = Excluded
 			} else {
-				info, child, err := inspect(dir, e.name, e.kind == Directory, Logical)
+				info, child, err := files.inspect(dir, e.name, e.kind == Directory, Logical, false)
 				if child != nil {
 					child.Close()
 				}
@@ -418,7 +421,8 @@ func Detail(ctx context.Context, volume Volume, target ID, mode SizeMode) (Detai
 	if err := ctx.Err(); err != nil {
 		return Details{}, err
 	}
-	info, dir, err := inspect(parent, node.Name, false, mode)
+	var files fileInspector
+	info, dir, err := files.inspect(parent, node.Name, false, mode, true)
 	if dir != nil {
 		dir.Close()
 	}

@@ -88,9 +88,70 @@ func TestWindowsAccessDenialDoesNotStopScan(t *testing.T) {
 			t.Errorf("restore fixture listing: %v (%s)", err, out)
 		}
 	})
-	s := Scan(t.Context(), v, v.Root(), Logical, nil)
-	children := childrenByName(s)
-	if s.Current.State != Partial || s.Current.Bytes != 3 || s.Issues != 1 || children["sealed"].State != Unavailable || children["visible"].State != Complete {
-		t.Fatalf("scan with access-denied child = %+v", s)
+	for _, mode := range []SizeMode{Logical, Allocated} {
+		s := ScanAtlas(t.Context(), v, v.Root(), mode, nil)
+		children := childrenByName(s)
+		visible, err := Detail(t.Context(), v, v.Root().child("visible"), mode)
+		if err != nil || s.Current.State != Partial || s.Current.Bytes != visible.Bytes || s.Issues != 1 || children["sealed"].State != Unavailable {
+			t.Fatalf("%s scan with access-denied child = %+v, detail error: %v", mode, s, err)
+		}
+	}
+}
+
+func TestAllocatedFastPathMatchesHandleQueries(t *testing.T) {
+	v := testVolume(t)
+	write(t, filepath.Join(v.root, "regular"), strings.Repeat("data", 8192))
+	write(t, filepath.Join(v.root, "empty"), "")
+	if err := os.Link(filepath.Join(v.root, "regular"), filepath.Join(v.root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(filepath.Join(v.root, "sparse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer f.Close()
+		const fsctlSetSparse = 0x900c4
+		var returned uint32
+		if err := syscall.DeviceIoControl(syscall.Handle(f.Fd()), fsctlSetSparse, nil, 0, nil, 0, &returned, nil); err != nil {
+			t.Logf("sparse fixture unavailable: %v", err)
+		}
+		if _, err := f.WriteAt([]byte("x"), 16<<20); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	d, err := openRoot(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	h, err := openWindowsChild(d, "regular", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var preferred fileInspector
+	_, combined := preferred.allocatedInfo(h)
+	syscall.CloseHandle(h)
+	t.Logf("combined metadata query supported: %t", combined)
+	legacy := fileInspector{legacyAllocation: true}
+	for _, name := range []string{"regular", "alias", "empty", "sparse"} {
+		fast, _, err := preferred.inspect(d, name, false, Allocated, false)
+		slow, _, oldErr := legacy.inspect(d, name, false, Allocated, false)
+		if err != nil || oldErr != nil || fast != slow {
+			t.Fatalf("%s: preferred=%+v (%v), legacy=%+v (%v)", name, fast, err, slow, oldErr)
+		}
+	}
+	var expected uint64
+	for _, name := range []string{"alias", "empty", "sparse"} {
+		info, _, err := legacy.inspect(d, name, false, Allocated, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected += info.bytes
+	}
+	view := ScanAtlas(t.Context(), v, v.Root(), Allocated, nil)
+	if view.Current.State != Complete || view.Current.Bytes != expected || childrenByName(view)["regular"].Bytes != 0 {
+		t.Fatalf("allocated aggregate or link owner differs: %+v", view)
 	}
 }

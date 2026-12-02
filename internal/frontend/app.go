@@ -417,6 +417,17 @@ func (a *app) accept(r result) {
 			if id := a.atlas.ui.refresh; id.Volume == a.job.id.Volume && id.Path != "" && id == a.target {
 				a.atlas.ui.refresh = backend.ID{}
 				a.atlas.pathDirty = true
+				if r.view != nil {
+					if i := slices.IndexFunc(r.view.Previews, func(view backend.Snapshot) bool {
+						return view.Current.ID == id && reusableLeaf(view)
+					}); i >= 0 {
+						a.view = r.view.Previews[i]
+						a.atlas.save(a.view)
+						a.showEmptyAtlas()
+						a.nextRoot()
+						break
+					}
+				}
 				a.queue(request{kind: scan, volume: a.job.volume, id: id})
 			} else {
 				a.nextRoot()
@@ -482,27 +493,51 @@ func (a *app) queue(r request) {
 	a.message = ""
 }
 
+// A root survey stays valid when navigation can use a cached snapshot.
+func (a *app) rootSurvey() (backend.ID, bool) {
+	if a.pending != nil {
+		return a.pending.id, a.pending.kind == scanRoot
+	}
+	return a.job.id, a.result != nil && !a.discard && a.job.kind == scanRoot
+}
+
+func (a *app) stopNavigationJob() {
+	if _, surveying := a.rootSurvey(); !surveying {
+		a.stop()
+	}
+}
+
+func reusableLeaf(view backend.Snapshot) bool {
+	return view.Current.State == backend.Complete && !view.Limited && (len(view.Children) == 0 || view.LeafComplete)
+}
+
 func (a *app) open(v backend.Volume, id backend.ID) {
 	a.target = id
 	a.index, a.offset, a.file = 0, 0, nil
-	if a.atlas != nil {
-		a.atlas.frame = nil
-		if view, ok := a.atlas.snapshots[id]; ok && !a.atlas.rootWaiting(id) && (view.Current.State == backend.Complete || view.Current.State == backend.Partial || view.Current.State == backend.Unavailable) {
-			a.stop()
-			a.view, a.message = view, ""
-			return
-		}
-	}
 	name := v.Name
 	if id.Path != "" {
 		name = id.Path
 	}
 	a.view = backend.Snapshot{Current: backend.Territory{ID: id, Name: name, Kind: backend.Directory, State: backend.Scanning}, Mode: a.mode}
 	if a.atlas != nil {
+		a.atlas.frame = nil
+		if root, surveying := a.rootSurvey(); surveying && root == id {
+			if old, ok := a.atlas.snapshots[id]; ok {
+				a.view = old
+			}
+			a.message = ""
+			return
+		}
+		if view, ok := a.atlas.snapshots[id]; ok && !a.atlas.rootWaiting(id) && (view.Current.State == backend.Complete || view.Current.State == backend.Partial || view.Current.State == backend.Unavailable) {
+			a.stopNavigationJob()
+			a.view, a.message = view, ""
+			return
+		}
 		if preview, ok := a.atlas.snapshot(id); ok && !a.atlas.rootWaiting(v.Root()) {
 			a.view = preview
-			if preview.Current.State == backend.Complete && !preview.Limited && (len(preview.Children) == 0 || preview.LeafComplete) {
-				a.stop()
+			if reusableLeaf(preview) {
+				a.stopNavigationJob()
+				a.message = ""
 				return
 			}
 		}

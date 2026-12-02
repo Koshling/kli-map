@@ -50,7 +50,9 @@ func readEntries(dir *os.File) ([]entry, error) {
 	return entries, err
 }
 
-func inspect(parent *os.File, name string, _ bool, mode SizeMode) (entryInfo, *os.File, error) {
+type fileInspector struct{}
+
+func (*fileInspector) inspect(parent *os.File, name string, _ bool, mode SizeMode, timestamps bool) (entryInfo, *os.File, error) {
 	info := entryInfo{kind: Unknown}
 	fd, err := linuxOpen(int(parent.Fd()), name, oPath|syscall.O_NOFOLLOW, resolveNoXDev|resolveNoSymlinks)
 	runtime.KeepAlive(parent)
@@ -65,7 +67,9 @@ func inspect(parent *os.File, name string, _ bool, mode SizeMode) (entryInfo, *o
 	if err := syscall.Fstat(fd, &stat); err != nil {
 		return info, nil, err
 	}
-	info.modified = time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec)
+	if timestamps {
+		info.modified = time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec)
+	}
 	switch stat.Mode & syscall.S_IFMT {
 	case syscall.S_IFDIR:
 		info.kind = Directory

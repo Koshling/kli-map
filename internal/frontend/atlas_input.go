@@ -367,10 +367,12 @@ func (a *app) atlasNavigateBack() bool {
 	m.ui.beginTransition(m.options.NoAnimation)
 	m.ui.refresh = backend.ID{}
 	m.ui.selected = old
-	a.stop()
+	a.stopNavigationJob()
 	a.target, a.view, a.file, a.message = backend.ID{}, backend.Snapshot{}, nil, ""
 	m.path, m.frame = nil, nil
-	a.nextRoot()
+	if !a.busy() {
+		a.nextRoot()
+	}
 	return true
 }
 

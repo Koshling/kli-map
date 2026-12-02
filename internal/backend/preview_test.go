@@ -36,6 +36,11 @@ func TestAtlasSurveyPreviews(t *testing.T) {
 	var sum uint64
 	for _, preview := range view.Previews {
 		sum += preview.Current.Bytes
+		for _, child := range preview.Children {
+			if child.Parent != preview.Current.ID || child.ID != preview.Current.ID.child(child.Name) {
+				t.Fatal("retained preview child lost its territory identity")
+			}
+		}
 		if preview.Current.State != Complete || preview.Limited {
 			t.Fatalf("unexpected preview status in %s", preview.Current.Name)
 		}

@@ -35,12 +35,12 @@ func (a *app) cancelAtlas() {
 	if progress != nil {
 		markCanceled(progress)
 		m.save(*progress)
-		if r.kind == scan {
+		if r.id == a.target {
 			old := a.selectedID()
 			a.view = *progress
 			a.restoreSelection(old)
 		}
-	} else if r.kind == scan && a.view.Current.State == backend.Scanning {
+	} else if r.id == a.target && a.view.Current.State == backend.Scanning {
 		markCanceled(&a.view)
 		m.save(a.view)
 	} else if _, shown := m.snapshots[r.id]; r.kind == scanRoot && !shown {
@@ -196,7 +196,8 @@ func (a *app) atlasRows(width, height int, phase int) []string {
 		if a.view.Limited {
 			status = fmt.Sprintf("%d/%d shown, %d unavailable / %s", len(a.view.Children), a.view.ChildCount, a.view.UnavailableChildren, status)
 		}
-		if a.busy() && (a.pending != nil && a.pending.kind != detail || a.result != nil && !a.discard && a.job.kind == scan) {
+		root, surveying := a.rootSurvey()
+		if a.busy() && (a.pending != nil && a.pending.kind != detail || a.result != nil && !a.discard && a.job.kind == scan || surveying && root == a.target) {
 			status = "Surveying / " + string(a.mode)
 			if !a.view.SurveyedAt.IsZero() {
 				status += " / showing " + a.view.SurveyedAt.Local().Format("15:04:05")
