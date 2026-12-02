@@ -68,7 +68,7 @@ func TestWindowsAccessDenialDoesNotStopScan(t *testing.T) {
 	cache := SurveyCache{file: filepath.Join(t.TempDir(), "survey.jsonl"), mode: Logical}
 	volumes := []Volume{v}
 	before := ScanAtlas(t.Context(), v, v.Root(), Logical, nil)
-	if err := cache.Save(volumes, map[ID]Snapshot{v.Root(): before}); err != nil {
+	if err := cache.Save(t.Context(), volumes, map[ID]Snapshot{v.Root(): before}); err != nil {
 		t.Fatal(err)
 	}
 	token, err := syscall.OpenCurrentProcessToken()
@@ -94,8 +94,11 @@ func TestWindowsAccessDenialDoesNotStopScan(t *testing.T) {
 			t.Errorf("restore fixture listing: %v (%s)", err, out)
 		}
 	})
-	if len(cache.Load(t.Context(), volumes)) != 0 {
-		t.Fatal("cache revealed names or sizes from a directory that lost access")
+	view := loadCache(t.Context(), cache, volumes)[v.Root()]
+	if !view.Cached || view.Current.State != Partial || view.Current.Bytes != 3 ||
+		view.UnavailableChildren != 1 || len(view.Children) != 1 || view.Children[0].Name != "visible" ||
+		len(view.Previews) != 0 {
+		t.Fatal("cache lost the accessible file or retained names or sizes from the denied directory")
 	}
 	for _, mode := range []SizeMode{Logical, Allocated} {
 		s := ScanAtlas(t.Context(), v, v.Root(), mode, nil)

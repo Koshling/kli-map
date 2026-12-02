@@ -60,6 +60,8 @@ func (a *app) cancelAtlas() {
 		m.save(*progress)
 		if r.id.Path == "" && progress.AccessDenied {
 			a.saveRoot(*progress)
+		} else if progress.AccessDenied {
+			a.invalidateRootEstimate(r.volume)
 		}
 		if r.id == a.target {
 			old := a.selectedID()

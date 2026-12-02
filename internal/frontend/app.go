@@ -34,7 +34,7 @@ type request struct {
 
 type result struct {
 	volumes []backend.Volume
-	cached  map[backend.ID]backend.Snapshot
+	cached  *backend.Snapshot
 	view    *backend.Snapshot
 	file    *backend.Details
 	err     error
@@ -319,7 +319,19 @@ func (a *app) start(parent context.Context) {
 		case discover:
 			final.volumes, final.err = List(ctx, demo)
 			if cache != nil && final.err == nil {
-				final.cached = cache.Load(ctx, final.volumes)
+				publish := func(update result) bool {
+					select {
+					case ch <- update:
+						return true
+					case <-ctx.Done():
+						return false
+					}
+				}
+				if publish(result{volumes: final.volumes}) {
+					cache.Load(ctx, final.volumes, func(view backend.Snapshot) bool {
+						return publish(result{cached: &view})
+					})
+				}
 			}
 		case scan, scanRoot:
 			var view backend.Snapshot
@@ -398,18 +410,20 @@ func (a *app) accept(r result) {
 			a.nextRoot()
 			return
 		}
+		if r.cached != nil {
+			a.atlas.save(*r.cached)
+			a.surveys[r.cached.Current.ID] = *r.cached
+			return
+		}
 		old := a.selectedID()
 		invalid := changedMounts(a.volumes, r.volumes)
 		a.volumes = r.volumes
 		if a.atlas != nil {
 			a.atlas.refresh(r.volumes, invalid)
 			a.forgetMounts(invalid)
-			if !a.cacheRead {
+			if !r.final {
 				a.cacheRead = true
-				for id, view := range r.cached {
-					a.atlas.save(view)
-					a.surveys[id] = view
-				}
+				return
 			}
 			a.atlas.ui.found = backend.Territory{}
 			if invalid[a.atlas.ui.inspected.Volume] {

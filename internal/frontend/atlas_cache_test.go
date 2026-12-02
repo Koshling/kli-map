@@ -40,6 +40,51 @@ func TestPreliminaryCacheDoesNotDelayRunningRootOrTrustLeaf(t *testing.T) {
 	}
 }
 
+func TestDiscoveryPublishesCacheBeforeOtherVolumesFinishValidation(t *testing.T) {
+	a := app{atlas: newAtlas(Options{}), surveys: make(map[backend.ID]backend.Snapshot)}
+	volumes := backend.DemoVolumes()
+	a.job = request{kind: discover}
+	a.result = make(chan result)
+	a.cancel = func() {}
+	a.accept(result{volumes: volumes})
+	if len(a.volumes) != len(volumes) || a.pending != nil {
+		t.Fatal("discovery withheld the initial world or started a root too early")
+	}
+	v := volumes[0]
+	preliminary := backend.DemoScanAtlas(v, v.Root(), backend.Logical)
+	preliminary.Cached = true
+	a.accept(result{cached: &preliminary})
+	if !a.atlas.snapshots[v.Root()].Cached || !a.surveys[v.Root()].Cached ||
+		a.result == nil || a.pending != nil {
+		t.Fatal("first cached map was not available during discovery")
+	}
+	a.accept(result{volumes: volumes, final: true})
+	if !a.atlas.snapshots[v.Root()].Cached || a.pending == nil || a.pending.kind != scanRoot {
+		t.Fatal("discovery did not retain the preliminary map and schedule fresh surveys")
+	}
+}
+
+func TestExcludedCacheContributionDoesNotBecomeFreeSpace(t *testing.T) {
+	v := backend.DemoVolumes()[0]
+	v.Space = backend.Capacity{Known: true, Total: 1000, Free: 400}
+	view := backend.Snapshot{
+		Current:             backend.Territory{ID: v.Root(), State: backend.Partial, Bytes: 350},
+		Children:            []backend.Territory{{ID: backend.ID{Volume: v.ID, Path: "kept"}, State: backend.Complete, Bytes: 250}},
+		ChildCount:          3,
+		UnavailableChildren: 1,
+		Cached:              true,
+		Limited:             true,
+	}
+	weights := make(map[landKind]float64)
+	for _, region := range territoryWeights(view, v, true, false) {
+		weights[region.kind] += region.weight
+	}
+	if weights[freeLand] != 400 || weights[grouped] != 100 ||
+		weights[unknownLand]+weights[unattributed] != 250 {
+		t.Fatalf("incorrect cached map weights: %v", weights)
+	}
+}
+
 func TestManualRefreshInvalidatesDifferentMount(t *testing.T) {
 	a := demoAtlas(false)
 	old := a.volumes[0]
@@ -99,6 +144,24 @@ func TestNestedAccessFailureInvalidatesCachedRoot(t *testing.T) {
 	if len(a.surveys) != 0 || a.atlas.snapshots[v.Root()].Cached ||
 		a.view.Cached || a.view.Current.State != backend.Unavailable {
 		t.Fatal("access failure retained stale root estimates")
+	}
+}
+
+func TestCancelAfterNestedAccessFailureInvalidatesCachedRoot(t *testing.T) {
+	a := demoAtlas(false)
+	v := a.volumes[0]
+	old := a.atlas.snapshots[v.Root()]
+	old.Cached = true
+	a.atlas.save(old)
+	a.surveys = map[backend.ID]backend.Snapshot{v.Root(): old}
+	id := old.Previews[0].Current.ID
+	a.job = request{kind: scan, id: id, volume: v}
+	denied := scanningView(v, id, a.mode)
+	denied.AccessDenied = true
+	a.atlas.progress = &denied
+	a.cancelAtlas()
+	if len(a.surveys) != 0 || a.atlas.snapshots[v.Root()].Cached {
+		t.Fatal("cancellation retained a cache after a known access failure")
 	}
 }
 

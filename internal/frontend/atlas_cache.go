@@ -1,11 +1,15 @@
 package frontend
 
 import (
+	"context"
 	"maps"
 	"slices"
+	"time"
 
 	"kli-map/internal/backend"
 )
+
+const cacheExitWait = 250 * time.Millisecond
 
 type cacheUpdate struct {
 	volumes []backend.Volume
@@ -22,16 +26,23 @@ func (a *app) startCache() func() {
 	updates := make(chan cacheUpdate, 1)
 	a.cacheUpdates = updates
 	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		defer close(done)
 		for update := range updates {
 			// A read-only or unavailable cache directory leaves the atlas usable.
-			_ = cache.Save(update.volumes, update.views)
+			_ = cache.Save(ctx, update.volumes, update.views)
 		}
 	}()
 	return func() {
+		defer cancel()
 		close(updates)
-		<-done
+		timer := time.NewTimer(cacheExitWait)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
 	}
 }
 

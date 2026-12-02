@@ -122,7 +122,7 @@ func (c cachedTerritory) territory(parent ID) Territory {
 	return Territory{ID: parent.child(c.Name), Parent: parent, Name: c.Name, Bytes: c.Bytes, Kind: c.Kind, State: c.State, Shared: c.Shared}
 }
 
-func (s cachedSurvey) snapshot(ctx context.Context, parent Territory, dir *os.File, mode SizeMode, at time.Time, limit int, files *fileInspector) (Snapshot, bool) {
+func (s cachedSurvey) snapshot(ctx context.Context, parent Territory, mode SizeMode, at time.Time, limit int, check func(cachedTerritory) (Territory, bool)) (Snapshot, bool) {
 	if s.State != parent.State || s.Bytes != parent.Bytes || s.Count < len(s.Children) ||
 		s.Unavailable < 0 || s.Unavailable > s.Count-len(s.Children) || len(s.Children) > limit {
 		return Snapshot{}, false
@@ -137,22 +137,44 @@ func (s cachedSurvey) snapshot(ctx context.Context, parent Territory, dir *os.Fi
 		}
 		seen[item.Name] = true
 		remaining -= item.Bytes
-		info, child, err := files.inspect(dir, item.Name, item.Kind == Directory, Logical, false)
-		if child != nil {
-			child.Close()
+		if node, ok := check(item); ok {
+			view.Current.Bytes -= item.Bytes - node.Bytes
+			if node.State == Partial {
+				view.Current.State = Partial
+			}
+			view.Children = append(view.Children, node)
+		} else {
+			excludeCachedChild(&view, item.Bytes)
 		}
-		if err != nil || info.kind != item.Kind {
-			return Snapshot{}, false
-		}
-		view.Children = append(view.Children, item.territory(parent.ID))
 	}
 	orderChildren(view.Children)
 	return view, true
 }
 
+func excludeCachedChild(view *Snapshot, bytes uint64) {
+	view.Current.Bytes -= bytes
+	view.Current.State = Partial
+	view.UnavailableChildren++
+	view.Limited = true
+}
+
+func (s cachedSurvey) checkChildren(ctx context.Context, parent Territory, dir *os.File, mode SizeMode, at time.Time, files *fileInspector) (Snapshot, bool) {
+	return s.snapshot(ctx, parent, mode, at, cachePreviewEntries, func(item cachedTerritory) (Territory, bool) {
+		return item.territory(parent.ID), cachedChildExists(files, dir, item)
+	})
+}
+
+func cachedChildExists(files *fileInspector, dir *os.File, item cachedTerritory) bool {
+	info, child, err := files.inspect(dir, item.Name, item.Kind == Directory, Logical, false)
+	if child != nil {
+		child.Close()
+	}
+	return err == nil && info.kind == item.Kind && (item.Kind != Directory || child != nil)
+}
+
 func (r cachedVolume) snapshot(ctx context.Context, v Volume, mode SizeMode) (Snapshot, bool) {
 	if r.Mount != v.cacheMount() || r.At.IsZero() || len(r.Previews) > previewDirectories ||
-		(r.Root.State != Complete && r.Root.State != Partial) {
+		len(r.Root.Children) > cacheRootEntries || (r.Root.State != Complete && r.Root.State != Partial) {
 		return Snapshot{}, false
 	}
 	dir, err := openTarget(ctx, v, v.Root())
@@ -164,27 +186,30 @@ func (r cachedVolume) snapshot(ctx context.Context, v Volume, mode SizeMode) (Sn
 	root := v.territory(v.Root())
 	root.State, root.Bytes = r.Root.State, r.Root.Bytes
 	var files fileInspector
-	view, ok := r.Root.snapshot(ctx, root, dir, mode, r.At, cacheRootEntries, &files)
-	if !ok {
-		return Snapshot{}, false
-	}
-	view.Visited, view.Issues = r.Visited, r.Issues
-	seen := make(map[string]bool, len(r.Previews))
-	roots := make(map[string]Territory, len(view.Children))
+	roots := make(map[string]cachedTerritory, len(r.Root.Children))
 	remaining := root.Bytes
-	for _, child := range view.Children {
+	for _, child := range r.Root.Children {
+		if child.Bytes > remaining {
+			return Snapshot{}, false
+		}
 		roots[child.Name] = child
 		remaining -= child.Bytes
 	}
+	// A directory retained in both lists needs only one access check. The
+	// root uses the resulting summary's contribution after exclusions.
+	checked := make(map[string]Territory, len(r.Previews))
+	var previews []Snapshot
+	var excludedBytes uint64
+	var excludedCount, previewOnly int
 	for _, preview := range r.Previews {
 		item := preview.Directory
-		if ctx.Err() != nil || !item.valid() || item.Kind != Directory || seen[item.Name] || item.Bytes > root.Bytes {
+		_, seen := checked[item.Name]
+		if ctx.Err() != nil || !item.valid() || item.Kind != Directory || seen {
 			return Snapshot{}, false
 		}
-		seen[item.Name] = true
-		parent := item.territory(root.ID)
-		if child, ok := roots[item.Name]; ok {
-			if child != parent {
+		saved, inRoot := roots[item.Name]
+		if inRoot {
+			if saved != item {
 				return Snapshot{}, false
 			}
 		} else {
@@ -192,34 +217,67 @@ func (r cachedVolume) snapshot(ctx context.Context, v Volume, mode SizeMode) (Sn
 				return Snapshot{}, false
 			}
 			remaining -= item.Bytes
+			previewOnly++
 		}
 		info, child, err := files.inspect(dir, item.Name, true, Logical, false)
+		checked[item.Name] = Territory{}
 		if err != nil || info.kind != Directory || child == nil {
-			return Snapshot{}, false
+			if child != nil {
+				child.Close()
+			}
+			if !inRoot {
+				excludedBytes += item.Bytes
+				excludedCount++
+			}
+			continue
 		}
-		sub, ok := preview.Survey.snapshot(ctx, parent, child, mode, r.At, cachePreviewEntries, &files)
+		sub, ok := preview.Survey.checkChildren(ctx, item.territory(root.ID), child, mode, r.At, &files)
 		child.Close()
 		if !ok {
 			return Snapshot{}, false
 		}
-		view.Previews = append(view.Previews, sub)
+		previews = append(previews, sub)
+		checked[item.Name] = sub.Current
+		if !inRoot {
+			excludedBytes += item.Bytes - sub.Current.Bytes
+		}
+	}
+	view, ok := r.Root.snapshot(ctx, root, mode, r.At, cacheRootEntries, func(item cachedTerritory) (Territory, bool) {
+		if node, checked := checked[item.Name]; checked {
+			return node, node.ID != (ID{})
+		}
+		return item.territory(root.ID), cachedChildExists(&files, dir, item)
+	})
+	if !ok || ctx.Err() != nil || previewOnly > r.Root.Count-r.Root.Unavailable-len(r.Root.Children) {
+		return Snapshot{}, false
+	}
+	view.Visited, view.Issues, view.Previews = r.Visited, r.Issues, previews
+	view.Current.Bytes -= excludedBytes
+	view.UnavailableChildren += excludedCount
+	for _, sub := range previews {
+		if sub.Current.State == Partial {
+			view.Current.State = Partial
+		}
+	}
+	if excludedCount > 0 {
+		view.Current.State = Partial
 	}
 	return view, true
 }
 
 // Load restores estimates for today's volumes after checking cached names
 // through the same metadata-only, no-follow traversal used by a survey.
-func (c SurveyCache) Load(ctx context.Context, volumes []Volume) map[ID]Snapshot {
+func (c SurveyCache) Load(ctx context.Context, volumes []Volume, yield func(Snapshot) bool) {
 	if ctx.Err() != nil {
-		return nil
+		return
 	}
 	stat, err := os.Lstat(c.file)
 	if err != nil || !stat.Mode().IsRegular() || stat.Size() > cacheFileBytes {
-		return nil
+		return
 	}
 	file, err := os.Open(c.file)
 	if err != nil {
-		return nil
+		return
 	}
 	defer file.Close()
 
@@ -228,30 +286,31 @@ func (c SurveyCache) Load(ctx context.Context, volumes []Volume) map[ID]Snapshot
 	var header cacheHeader
 	if !scanner.Scan() || json.Unmarshal(scanner.Bytes(), &header) != nil ||
 		header.Version != surveyCacheVersion || header.Mode != c.mode {
-		return nil
+		return
 	}
 	current := make(map[string]Volume, len(volumes))
 	for _, v := range volumes {
 		current[v.ID] = v
 	}
-	views := make(map[ID]Snapshot)
 	for ctx.Err() == nil && scanner.Scan() {
 		var record cachedVolume
 		if json.Unmarshal(scanner.Bytes(), &record) == nil {
 			if v, ok := current[record.ID]; ok {
 				delete(current, record.ID)
-				if view, ok := record.snapshot(ctx, v, c.mode); ok {
-					views[v.Root()] = view
+				if view, ok := record.snapshot(ctx, v, c.mode); ok && !yield(view) {
+					return
 				}
 			}
 		}
 	}
-	return views
 }
 
 // Save writes a private, versioned cache beside the previous file and
 // replaces it only after the new data has been written and synced.
-func (c SurveyCache) Save(volumes []Volume, views map[ID]Snapshot) error {
+func (c SurveyCache) Save(ctx context.Context, volumes []Volume, views map[ID]Snapshot) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dir := filepath.Dir(c.file)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -261,7 +320,10 @@ func (c SurveyCache) Save(volumes []Volume, views map[ID]Snapshot) error {
 		return err
 	}
 	defer os.Remove(temp.Name())
-	err = c.write(temp, volumes, views)
+	err = c.write(ctx, temp, volumes, views)
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err == nil {
 		err = temp.Sync()
 	}
@@ -272,16 +334,22 @@ func (c SurveyCache) Save(volumes []Volume, views map[ID]Snapshot) error {
 	if closeErr != nil {
 		return closeErr
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return os.Rename(temp.Name(), c.file)
 }
 
-func (c SurveyCache) write(file *os.File, volumes []Volume, views map[ID]Snapshot) error {
+func (c SurveyCache) write(ctx context.Context, file *os.File, volumes []Volume, views map[ID]Snapshot) error {
 	out := bufio.NewWriter(file)
 	if err := json.NewEncoder(out).Encode(cacheHeader{surveyCacheVersion, c.mode}); err != nil {
 		return err
 	}
 	written := out.Buffered()
 	for _, v := range volumes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		view, ok := views[v.Root()]
 		if !ok || view.Synthetic || view.Mode != c.mode || view.SurveyedAt.IsZero() || view.Current.ID != v.Root() ||
 			(view.Current.State != Complete && view.Current.State != Partial) {
