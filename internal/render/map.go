@@ -39,11 +39,12 @@ type MapMark struct {
 }
 
 type Map struct {
-	Bounds MapBounds
-	Sample func(x, y int) uint8
-	Owner  func(x, y int) int
-	Marks  []MapMark
-	Labels []MapLabel
+	Monochrome bool
+	Bounds     MapBounds
+	Sample     func(x, y int) uint8
+	Owner      func(x, y int) int
+	Marks      []MapMark
+	Labels     []MapLabel
 }
 
 type MapLabel struct {
@@ -76,7 +77,7 @@ type pen struct{ foreground, background uint8 }
 
 var ink = [...]string{"39", "97", "36", "32", "33", "35", "31", "34", "91", "90", "96"}
 var paper = [...]string{"49", "107", "46", "42", "43", "45", "41", "44", "101", "100", "106"}
-var shades = [...]rune{' ', '.', 'a', 'b', 'c', 'd', 'e', 'f', '?', ':', '+'}
+var shades = [...]rune{' ', '.', ':', '/', '=', '\\', '+', '~', '?', ',', '*'}
 
 func (m Map) Rows(width, height int, style MapStyle) []string {
 	return m.Project(width, height, style, 0).Rows(-1, -1, 0, false)
@@ -290,7 +291,11 @@ func (p *Projection) row(y, cursorX, selected int, light bool) string {
 			if label.owner == selected {
 				code = "1;30;106"
 			}
-			row.WriteString(Styled(code, label.text))
+			if p.world.Monochrome {
+				row.WriteString(label.text)
+			} else {
+				row.WriteString(Styled(code, label.text))
+			}
 			current = pen{}
 			x += label.width - 1
 			continue
@@ -313,13 +318,34 @@ func (p *Projection) row(y, cursorX, selected int, light bool) string {
 			case ASCII:
 				color := colors[0]
 				glyph, stylePen = shades[color], pen{color, 0}
+				if color >= 2 && color <= 7 && p.world.Owner != nil {
+					cx, cy := coords[0][0], coords[0][1]
+					owner := p.world.Owner(cx, cy)
+					step := max(1, int(1/p.scale))
+					switch {
+					case p.world.Owner(cx-step, cy) != owner:
+						glyph = '|'
+					case p.world.Owner(cx, cy-2*step) != owner:
+						glyph = '-'
+					}
+				}
 			case Braille:
 				glyph, stylePen = braille(colors)
+				if glyph == '\u28ff' && stylePen.background == 0 {
+					masks := [...]rune{0, 0x09, 0x95, 0xaa, 0x5a, 0xa5, 0x69, 0x96, 0xdb, 0x12, 0xff}
+					glyph = 0x2800 + masks[stylePen.foreground]
+				}
 			default:
 				glyph, stylePen = halfBlock(colors[0], colors[1])
+				if p.world.Monochrome && colors[0] != 0 && colors[1] != 0 {
+					glyph = shades[colors[0]]
+					if colors[0] != colors[1] {
+						glyph = '-'
+					}
+				}
 			}
 		}
-		if current != stylePen {
+		if !p.world.Monochrome && current != stylePen {
 			fg, bg := ink[stylePen.foreground], paper[stylePen.background]
 			if light {
 				switch stylePen.foreground {

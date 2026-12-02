@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"time"
 
 	"kli-map/internal/backend"
@@ -37,20 +38,21 @@ type result struct {
 }
 
 type app struct {
-	mode          backend.SizeMode
-	demo          bool
-	volumes       []backend.Volume
-	target        backend.ID
-	view          backend.Snapshot
-	file          *backend.Details
-	index, offset int
-	message       string
-	pending       *request
-	job           request
-	result        <-chan result
-	cancel        context.CancelFunc
-	discard       bool
-	atlas         *atlasState
+	discoveryGeneration uint64
+	mode                backend.SizeMode
+	demo                bool
+	volumes             []backend.Volume
+	target              backend.ID
+	view                backend.Snapshot
+	file                *backend.Details
+	index, offset       int
+	message             string
+	pending             *request
+	job                 request
+	result              <-chan result
+	cancel              context.CancelFunc
+	discard             bool
+	atlas               *atlasState
 }
 
 func List(ctx context.Context, demo bool) ([]backend.Volume, error) {
@@ -77,6 +79,21 @@ func Run(ctx context.Context, terminalSession *terminal.Session, out io.Writer, 
 			a.cancel()
 		}
 	}()
+	var scheduled, poll <-chan time.Time
+	if options.Refresh > 0 {
+		t := time.NewTicker(options.Refresh)
+		defer t.Stop()
+		scheduled = t.C
+	}
+	if !options.Demo && !options.FileDemo {
+		t := time.NewTicker(10 * time.Second)
+		defer t.Stop()
+		poll = t.C
+	}
+	var devices <-chan result
+	var discoveryAtPoll uint64
+	monitorCtx, stopMonitor := context.WithCancel(ctx)
+	defer stopMonitor()
 	var screen render.Rows
 	var w, h int
 	var started time.Time
@@ -142,6 +159,26 @@ func Run(ctx context.Context, terminalSession *terminal.Session, out io.Writer, 
 		case update := <-a.result:
 			a.accept(update)
 			dirty = true
+		case <-scheduled:
+			if a.pending == nil && a.result == nil {
+				a.queue(request{kind: discover})
+				dirty = true
+			}
+		case <-poll:
+			if devices == nil && (!a.busy() || a.job.kind != discover) {
+				ch := make(chan result, 1)
+				discoveryAtPoll = a.discoveryGeneration
+				devices = ch
+				go func() {
+					v, err := List(monitorCtx, false)
+					ch <- result{volumes: v, err: err}
+				}()
+			}
+		case update := <-devices:
+			devices = nil
+			if update.err == nil && discoveryAtPoll == a.discoveryGeneration && !(a.busy() && a.job.kind == discover) {
+				dirty = a.updateDevices(update.volumes)
+			}
 		case <-ticks:
 			dirty = true
 		case <-resize.C:
@@ -152,6 +189,62 @@ func Run(ctx context.Context, terminalSession *terminal.Session, out io.Writer, 
 			dirty = width != w || height != h
 		}
 	}
+}
+
+func (a *app) updateDevices(volumes []backend.Volume) bool {
+	old := a.volumes
+	contains := func(vs []backend.Volume, id string) bool {
+		return slices.ContainsFunc(vs, func(v backend.Volume) bool { return v.ID == id })
+	}
+	changed := len(volumes) != len(old)
+	m := a.atlas
+	for _, v := range volumes {
+		if !contains(old, v.ID) {
+			changed = true
+			m.rootQueue = append(m.rootQueue, v)
+		}
+	}
+	if !changed {
+		return false
+	}
+	selected := a.selectedID()
+	a.volumes = volumes
+	for id := range m.snapshots {
+		if !contains(volumes, id.Volume) {
+			delete(m.snapshots, id)
+		}
+	}
+	m.recent = slices.DeleteFunc(m.recent, func(id backend.ID) bool { return !contains(volumes, id.Volume) })
+	m.rootQueue = slices.DeleteFunc(m.rootQueue, func(v backend.Volume) bool { return !contains(volumes, v.ID) })
+	if a.job.id.Volume != "" && a.result != nil && !contains(volumes, a.job.id.Volume) {
+		a.stop()
+	}
+	if a.target.Volume != "" && !contains(volumes, a.target.Volume) {
+		a.stop()
+		a.target = backend.ID{}
+		a.view = backend.Snapshot{}
+		a.file = nil
+		m.path = nil
+		m.ui = atlasUI{}
+		a.message = "Selected volume is no longer available"
+	}
+	m.ui.infoLines = nil
+	if m.ui.inspected.Volume != "" && !contains(volumes, m.ui.inspected.Volume) {
+		m.ui.panel = panelNone
+		m.ui.inspected = backend.ID{}
+		a.file = nil
+	}
+	if m.ui.panel == panelSearch {
+		a.searchAtlas()
+		m.ui.choice = 0
+	}
+	m.frame = nil
+	m.pathDirty = true
+	a.restoreSelection(selected)
+	if !a.busy() {
+		a.nextRoot()
+	}
+	return true
 }
 
 func (a *app) animationInterval() time.Duration {
@@ -176,6 +269,9 @@ func (a *app) busy() bool {
 
 func (a *app) start(parent context.Context) {
 	req := *a.pending
+	if req.kind == discover {
+		a.discoveryGeneration++
+	}
 	a.pending, a.job, a.discard = nil, req, false
 	ctx, cancel := context.WithCancel(parent)
 	ch := make(chan result, 1)
@@ -269,9 +365,10 @@ func (a *app) accept(r result) {
 			}
 		} else if a.target.Volume != "" {
 			a.target, a.index, a.offset = backend.ID{}, 0, 0
+			a.view, a.file = backend.Snapshot{}, nil
 			if a.atlas != nil {
 				a.atlas.path = nil
-				a.atlas.ui.selected = backend.ID{}
+				a.atlas.ui = atlasUI{}
 			}
 			a.message = "Selected volume is no longer available"
 			a.nextRoot()
@@ -308,6 +405,9 @@ func (a *app) accept(r result) {
 				a.showEmptyAtlas()
 			}
 			a.restoreSelection(old)
+			if r.final {
+				a.nextRoot()
+			}
 		}
 	case detail:
 		if a.selectedID() == a.job.id || a.atlas != nil && a.atlas.ui.inspected == a.job.id {
@@ -359,7 +459,7 @@ func (a *app) open(v backend.Volume, id backend.ID) {
 	if a.atlas != nil {
 		if preview, ok := a.atlas.snapshot(id); ok && !a.atlas.rootWaiting(v.Root()) {
 			a.view = preview
-			if preview.Current.State == backend.Complete && !preview.Limited && len(preview.Children) == 0 {
+			if preview.Current.State == backend.Complete && !preview.Limited && (len(preview.Children) == 0 || preview.LeafComplete) {
 				a.stop()
 				return
 			}

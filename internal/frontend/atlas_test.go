@@ -67,7 +67,7 @@ func TestAtlasSizesStylesAndNavigation(t *testing.T) {
 	a := demoAtlas(false)
 	a.volumes[0].Name = "East\x1b]40\a日本"
 	f := a.atlasFrame()
-	for i, glyphs := range []string{"▀▄█", "abcd", "⣿"} {
+	for i, glyphs := range []string{"▀▄█", "|~=", "⠉⢕⡚⢥⡩⢖⣛⠒⢪"} {
 		for _, size := range [][2]int{{80, 24}, {120, 30}, {160, 50}, {240, 66}} {
 			rows := a.rows(size[0], size[1], 0)
 			if len(rows) != size[1] || !strings.Contains(rows[0], "SYNTHETIC DEMO") || !strings.Contains(rows[len(rows)-1], "Q quit") {
@@ -451,8 +451,11 @@ func TestAtlasRefreshReturnsFromMissingDirectory(t *testing.T) {
 	}
 	a.start(t.Context())
 	a.accept(result{view: &backend.Snapshot{Current: backend.Territory{ID: id, State: backend.Unavailable}, Missing: true}, final: true})
-	if a.target != v.Root() || a.busy() || !strings.Contains(a.message, "no longer available") {
+	if a.target != v.Root() || !strings.Contains(a.message, "no longer available") {
 		t.Fatal("a missing directory should return to the nearest available parent")
+	}
+	if a.pending == nil || a.pending.kind != scanRoot || a.pending.volume.ID == v.ID {
+		t.Fatal("returning to the parent lost the remaining volume refresh")
 	}
 	a.atlasFrame()
 	if len(a.atlas.path) != 1 {
@@ -502,4 +505,40 @@ func BenchmarkAtlasFrame(b *testing.B) {
 			a.rows(120+40*(i%2), 30+20*(i%2), 0)
 		}
 	})
+}
+
+func TestDeviceChangesDuringSurvey(t *testing.T) {
+	a := demoAtlas(false)
+	a.target = a.volumes[0].Root()
+	a.job = request{kind: scan, id: a.target}
+	a.result = make(chan result)
+	canceled := false
+	a.cancel = func() { canceled = true }
+	if a.updateDevices(a.volumes) {
+		t.Fatal("unchanged volumes invalidated frame")
+	}
+	if !a.updateDevices(a.volumes[1:]) || !canceled || a.target.Volume != "" {
+		t.Fatal("removed device remained active")
+	}
+	for id := range a.atlas.snapshots {
+		if id.Volume == a.job.id.Volume {
+			t.Fatal("removed device snapshot retained")
+		}
+	}
+}
+
+func TestOpenReusesOnlyCompleteLeafPreview(t *testing.T) {
+	for _, tc := range []struct{ leaf, limited, wantScan bool }{{true, false, false}, {true, true, true}, {false, false, true}} {
+		a := demoAtlas(false)
+		v := a.volumes[0]
+		id := backend.ID{Volume: v.ID, Path: "leaf"}
+		view := backend.Snapshot{Current: backend.Territory{ID: id, Kind: backend.Directory, State: backend.Complete}, Children: []backend.Territory{{Name: "item", Kind: backend.File}}, LeafComplete: tc.leaf, Limited: tc.limited}
+		root := a.atlas.snapshots[v.Root()]
+		root.Previews = []backend.Snapshot{view}
+		a.atlas.save(root)
+		a.open(v, id)
+		if (a.pending != nil) != tc.wantScan || a.view.Current.ID != id {
+			t.Fatalf("leaf=%t limited=%t pending=%v", tc.leaf, tc.limited, a.pending)
+		}
+	}
 }

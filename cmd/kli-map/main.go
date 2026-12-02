@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"kli-map/internal/backend"
 	"kli-map/internal/frontend"
@@ -41,12 +42,16 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (err error) 
 	light := flags.Bool("light", false, "use a palette for light terminal backgrounds")
 	noColor := flags.Bool("no-color", os.Getenv("NO_COLOR") != "", "omit ANSI colors")
 	noAnimation := flags.Bool("no-animation", false, "disable decorative atlas animations")
+	refresh := flags.Duration("refresh", 0, "full survey interval (0 disables, minimum 30s)")
 	list := flags.Bool("list", false, "list local volumes and exit using plain text")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
+	}
+	if *refresh != 0 && *refresh < 30*time.Second {
+		return errors.New("refresh must be zero or at least 30s")
 	}
 	if flags.NArg() != 0 {
 		return errors.New("unexpected positional argument")
@@ -63,7 +68,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (err error) 
 	if *geometry != "grow" && *geometry != "voronoi" {
 		return errors.New("geometry must be grow or voronoi")
 	}
-	options := frontend.Options{Demo: *demo, FileDemo: *fileDemo, Style: render.MapStyle(*style),
+	options := frontend.Options{Refresh: *refresh, Demo: *demo, FileDemo: *fileDemo, Style: render.MapStyle(*style),
 		Seed: *seed, Voronoi: *geometry == "voronoi", Light: *light, NoAnimation: *noAnimation, NoColor: *noColor}
 	if *preview != "" {
 		if *list {

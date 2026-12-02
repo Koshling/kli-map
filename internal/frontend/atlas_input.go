@@ -328,6 +328,9 @@ func (a *app) navigateAtlas(id, focus backend.ID) bool {
 	m.frame = nil
 	m.ui.selected = focus
 	a.open(v, id)
+	if !a.busy() {
+		a.nextRoot()
+	}
 	a.showEmptyAtlas()
 	return true
 }
