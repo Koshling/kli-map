@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
 
 type SizeMode string
@@ -110,11 +111,16 @@ type Snapshot struct {
 	Issues    uint64
 	Issue     string
 	Synthetic bool
+	// Previews contains bounded, one-level summaries from the same survey.
+	Previews []Snapshot
+	Limited  bool
+	Missing  bool
 }
 
 type Details struct {
 	Territory
-	Links uint64
+	Links             uint64
+	Created, Modified time.Time
 }
 
 func (v Volume) SpaceIssue() string { return v.spaceIssue }

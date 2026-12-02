@@ -37,6 +37,10 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (err error) 
 	seed := flags.Uint64("seed", 42, "world seed")
 	geometry := flags.String("geometry", "grow", "map generator: grow or voronoi")
 	preview := flags.String("preview", "", "print one synthetic ANSI frame at WIDTHxHEIGHT and exit")
+	scene := flags.String("scene", "world", "preview scene: world, continent, country, selection, info, or empty")
+	light := flags.Bool("light", false, "use a palette for light terminal backgrounds")
+	noColor := flags.Bool("no-color", os.Getenv("NO_COLOR") != "", "omit ANSI colors")
+	noAnimation := flags.Bool("no-animation", false, "disable decorative atlas animations")
 	list := flags.Bool("list", false, "list local volumes and exit using plain text")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -60,7 +64,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (err error) 
 		return errors.New("geometry must be grow or voronoi")
 	}
 	options := frontend.Options{Demo: *demo, FileDemo: *fileDemo, Style: render.MapStyle(*style),
-		Seed: *seed, Voronoi: *geometry == "voronoi"}
+		Seed: *seed, Voronoi: *geometry == "voronoi", Light: *light, NoAnimation: *noAnimation, NoColor: *noColor}
 	if *preview != "" {
 		if *list {
 			return errors.New("preview and list are separate modes")
@@ -71,7 +75,10 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (err error) 
 		if !found || wErr != nil || hErr != nil || width < 40 || width > 320 || height < 10 || height > 120 {
 			return errors.New("preview must be WIDTHxHEIGHT between 40x10 and 320x120")
 		}
-		return frontend.Preview(out, width, height, mode, options)
+		return frontend.PreviewScene(out, width, height, mode, options, *scene)
+	}
+	if *scene != "world" {
+		return errors.New("scene requires preview")
 	}
 	if *list {
 		volumes, err := frontend.List(ctx, *demo)
@@ -99,7 +106,21 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (err error) 
 		}
 		return err
 	}
-	t, err := terminal.Open()
+	if !*fileDemo && !*demo {
+		explicit := false
+		flags.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "seed" })
+		filename, configErr := seedFile()
+		if configErr == nil && !explicit {
+			options.Seed = loadSeed(filename, options.Seed)
+		}
+		options.SaveSeed = func(seed uint64) error {
+			if configErr != nil {
+				return configErr
+			}
+			return saveSeed(filename, seed)
+		}
+	}
+	t, err := terminal.Open(!*fileDemo)
 	if err != nil {
 		return fmt.Errorf("open terminal (use --list for plain text): %w", err)
 	}

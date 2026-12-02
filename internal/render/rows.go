@@ -4,6 +4,7 @@ package render
 import (
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -104,6 +105,15 @@ func Styled(code, text string) string {
 		return ""
 	}
 	return "\x1b[" + code + "m" + text + "\x1b[0m"
+}
+
+var sgr = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// WithoutColor removes the styling produced by this package.
+func WithoutColor(rows []string) {
+	for i, row := range rows {
+		rows[i] = sgr.ReplaceAllString(row, "")
+	}
 }
 
 func Progress(width int, used, total uint64, coloredFree bool) string {

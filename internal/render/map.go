@@ -1,6 +1,10 @@
 package render
 
-import "strings"
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
 
 type MapStyle string
 
@@ -31,13 +35,41 @@ func (b MapBounds) Height() int { return b.MaxY - b.MinY }
 type MapMark struct {
 	X, Y  int
 	Color uint8
-	Focus bool
+	Owner int
 }
 
 type Map struct {
 	Bounds MapBounds
 	Sample func(x, y int) uint8
+	Owner  func(x, y int) int
 	Marks  []MapMark
+	Labels []MapLabel
+}
+
+type MapLabel struct {
+	Owner, X, Y int
+	Text        string
+}
+
+type labelPlacement struct {
+	text  string
+	width int
+	owner int
+}
+
+// Projection is shared by drawing, annotations, and pointer input.
+type Projection struct {
+	world             Map
+	Width, Height     int
+	style             MapStyle
+	scale, midX, midY float64
+	markers           map[int][]MapMark
+	labels            map[int]labelPlacement
+	covered           map[int]int
+	Numbers           map[int]string
+	labelRows         map[int]int
+	baseRows          []string
+	baseLight         bool
 }
 
 type pen struct{ foreground, background uint8 }
@@ -47,71 +79,265 @@ var paper = [...]string{"49", "107", "46", "42", "43", "45", "41", "44", "101", 
 var shades = [...]rune{' ', '.', 'a', 'b', 'c', 'd', 'e', 'f', '?', ':', '+'}
 
 func (m Map) Rows(width, height int, style MapStyle) []string {
-	if width <= 0 || height <= 0 {
-		return nil
-	}
-	rows := make([]string, height)
-	if !m.Bounds.valid {
-		return rows
+	return m.Project(width, height, style, 0).Rows(-1, -1, 0, false)
+}
+
+func (m Map) Project(width, height int, style MapStyle, selected int) *Projection {
+	p := &Projection{world: m, Width: width, Height: height, style: style}
+	if !m.Bounds.valid || width <= 0 || height <= 0 {
+		return p
 	}
 	// A typical monospace glyph is twice as tall as it is wide. Every style
 	// uses the very same viewport in world units.
-	scale := min(float64(max(1, width-6))/float64(m.Bounds.Width()), float64(max(1, height-2)*2)/float64(m.Bounds.Height()))
-	scale = min(scale, 2)
-	midX := float64(m.Bounds.MinX+m.Bounds.MaxX) / 2
-	midY := float64(m.Bounds.MinY+m.Bounds.MaxY) / 2
-	gridX := func(x float64) int { return intFloor(midX + (x-float64(width)/2)/scale) }
-	gridY := func(y float64) int { return intFloor(midY + (y-float64(height)/2)*2/scale) }
-	markers := make(map[int]MapMark, len(m.Marks))
+	p.scale = min(float64(max(1, width-6))/float64(m.Bounds.Width()), float64(max(1, height-2)*2)/float64(m.Bounds.Height()))
+	p.midX = float64(m.Bounds.MinX+m.Bounds.MaxX) / 2
+	p.midY = float64(m.Bounds.MinY+m.Bounds.MaxY) / 2
+	p.markers = make(map[int][]MapMark, len(m.Marks))
 	for _, mark := range m.Marks {
-		x := intFloor((float64(mark.X)+.5-midX)*scale + float64(width)/2)
-		y := intFloor((float64(mark.Y)+.5-midY)*scale/2 + float64(height)/2)
-		if x >= 0 && x < width && y >= 0 && y < height {
-			p := y*width + x
-			if _, ok := markers[p]; !ok || mark.Focus {
-				markers[p] = mark
+		x, y := p.Point(mark.X, mark.Y)
+		if p.contains(x, y) {
+			at := y*width + x
+			p.markers[at] = append(p.markers[at], mark)
+		}
+	}
+	p.placeLabels(selected)
+	return p
+}
+
+func (p *Projection) Point(x, y int) (int, int) {
+	return intFloor((float64(x)+.5-p.midX)*p.scale + float64(p.Width)/2),
+		intFloor((float64(y)+.5-p.midY)*p.scale/2 + float64(p.Height)/2)
+}
+
+func (p *Projection) contains(x, y int) bool {
+	return p.scale > 0 && x >= 0 && x < p.Width && y >= 0 && y < p.Height
+}
+
+func (p *Projection) samples(x, y int) ([8][2]int, int) {
+	var coords [8][2]int
+	columns, rows := 1, 2
+	switch p.style {
+	case ASCII:
+		rows = 1
+	case Braille:
+		columns, rows = 2, 4
+	}
+	for i := range columns * rows {
+		dx := float64(x) + (float64(i/rows)+.5)/float64(columns)
+		dy := float64(y) + (float64(i%rows)+.5)/float64(rows)
+		coords[i] = [2]int{intFloor(p.midX + (dx-float64(p.Width)/2)/p.scale),
+			intFloor(p.midY + (dy-float64(p.Height)/2)*2/p.scale)}
+	}
+	return coords, columns * rows
+}
+
+// Hits returns the visible marker first, then owners in sample order.
+// The caller can cycle through the result on repeated clicks.
+func (p *Projection) Hits(x, y int, dst []int) []int {
+	if !p.contains(x, y) || p.world.Owner == nil {
+		return dst
+	}
+	at := y*p.Width + x
+	if owner := p.covered[at]; owner != 0 {
+		return append(dst, owner)
+	}
+	push := func(owner int) {
+		if owner == 0 {
+			return
+		}
+		for _, seen := range dst {
+			if seen == owner {
+				return
+			}
+		}
+		dst = append(dst, owner)
+	}
+	for _, mark := range p.markers[at] {
+		push(mark.Owner)
+	}
+	coords, count := p.samples(x, y)
+	for _, coord := range coords[:count] {
+		push(p.world.Owner(coord[0], coord[1]))
+	}
+	return dst
+}
+
+func (p *Projection) First(owner int) (int, int, bool) {
+	for y := range p.Height {
+		for x := range p.Width {
+			var buffer [16]int
+			for _, candidate := range p.Hits(x, y, buffer[:0]) {
+				if candidate == owner {
+					return x, y, true
+				}
 			}
 		}
 	}
-	for y := range height {
-		var row strings.Builder
-		row.Grow(width)
-		var current pen
-		for x := range width {
-			var glyph rune
-			var stylePen pen
-			fX, fY := float64(x), float64(y)
-			if mark, ok := markers[y*width+x]; ok {
-				glyph, stylePen = '*', pen{mark.Color, 0}
-				if mark.Focus {
-					glyph, stylePen = '+', pen{10, 0}
-				}
-			} else {
-				switch style {
-				case ASCII:
-					color := m.Sample(gridX(fX+.5), gridY(fY+.5))
-					glyph, stylePen = shades[color], pen{color, 0}
-				case Braille:
-					var dots [8]uint8
-					for i := range dots {
-						dots[i] = m.Sample(gridX(fX+.25+.5*float64(i/4)), gridY(fY+.125+.25*float64(i%4)))
-					}
-					glyph, stylePen = braille(dots)
-				default:
-					top := m.Sample(gridX(fX+.5), gridY(fY+.25))
-					bottom := m.Sample(gridX(fX+.5), gridY(fY+.75))
-					glyph, stylePen = halfBlock(top, bottom)
-				}
+	return 0, 0, false
+}
+
+func (p *Projection) placeLabels(selected int) {
+	if p.world.Owner == nil || len(p.world.Labels) == 0 {
+		return
+	}
+	p.labels = make(map[int]labelPlacement)
+	p.covered = make(map[int]int)
+	p.Numbers = make(map[int]string)
+	p.labelRows = make(map[int]int)
+	number := 0
+	for _, priority := range []bool{true, false} {
+		for _, label := range p.world.Labels {
+			if (label.Owner == selected) != priority {
+				continue
 			}
-			if current != stylePen {
-				row.WriteString("\x1b[" + ink[stylePen.foreground] + ";" + paper[stylePen.background] + "m")
-				current = stylePen
+			cx, cy := p.Point(label.X, label.Y)
+			for _, limit := range []int{22, 10, 5, 0} {
+				text, width := FitWidth(label.Text, limit)
+				if limit == 0 {
+					text = fmt.Sprint(number + 1)
+					width = len(text)
+				}
+				if width == 0 || !p.placeLabel(label.Owner, cx, cy, text, width) {
+					continue
+				}
+				if limit == 0 {
+					number++
+					p.Numbers[label.Owner] = text
+				}
+				break
 			}
-			row.WriteRune(glyph)
 		}
-		rows[y] = strings.TrimRight(row.String(), " ")
+	}
+}
+
+func (p *Projection) placeLabel(owner, cx, cy int, text string, width int) bool {
+	for dy := range 11 {
+		y := cy + (dy+1)/2*(1-2*(dy%2))
+		for dx := range 19 {
+			x := cx - width/2 + (dx+1)/2*(1-2*(dx%2))
+			if !p.contains(x, y) || !p.contains(x+width-1, y) {
+				continue
+			}
+			fits := true
+			for col := x; col < x+width; col++ {
+				at := y*p.Width + col
+				coords, count := p.samples(col, y)
+				if p.covered[at] != 0 || len(p.markers[at]) != 0 {
+					fits = false
+					break
+				}
+				for _, c := range coords[:count] {
+					if p.world.Owner(c[0], c[1]) != owner {
+						fits = false
+						break
+					}
+				}
+				if !fits {
+					break
+				}
+			}
+			if fits {
+				at := y*p.Width + x
+				p.labels[at] = labelPlacement{text, width, owner}
+				p.labelRows[owner] = y
+				for col := range width {
+					p.covered[at+col] = owner
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *Projection) Rows(cursorX, cursorY, selected int, light bool) []string {
+	if p.Width <= 0 || p.Height <= 0 {
+		return nil
+	}
+	if p.scale == 0 {
+		return make([]string, p.Height)
+	}
+	if p.baseRows == nil || p.baseLight != light {
+		p.baseRows = make([]string, p.Height)
+		p.baseLight = light
+		for y := range p.baseRows {
+			p.baseRows[y] = p.row(y, -1, 0, light)
+		}
+	}
+	rows := slices.Clone(p.baseRows)
+	hasCursor := p.contains(cursorX, cursorY)
+	if hasCursor {
+		rows[cursorY] = p.row(cursorY, cursorX, selected, light)
+	}
+	if y, ok := p.labelRows[selected]; ok && (!hasCursor || cursorY != y) {
+		rows[y] = p.row(y, -1, selected, light)
 	}
 	return rows
+}
+
+func (p *Projection) row(y, cursorX, selected int, light bool) string {
+	var row strings.Builder
+	row.Grow(p.Width)
+	var current pen
+	for x := 0; x < p.Width; x++ {
+		var glyph rune
+		var stylePen pen
+		at := y*p.Width + x
+		label, hasLabel := p.labels[at]
+		marks := p.markers[at]
+		if hasLabel {
+			code := "30;107"
+			if label.owner == selected {
+				code = "1;30;106"
+			}
+			row.WriteString(Styled(code, label.text))
+			current = pen{}
+			x += label.width - 1
+			continue
+		}
+		if x == cursorX && p.covered[at] == 0 {
+			glyph, stylePen = '+', pen{10, 0}
+		} else if len(marks) > 0 {
+			mark := marks[0]
+			glyph, stylePen = '*', pen{mark.Color, 0}
+			if len(marks) > 1 {
+				glyph = '#'
+			}
+		} else {
+			coords, count := p.samples(x, y)
+			var colors [8]uint8
+			for i, c := range coords[:count] {
+				colors[i] = p.world.Sample(c[0], c[1])
+			}
+			switch p.style {
+			case ASCII:
+				color := colors[0]
+				glyph, stylePen = shades[color], pen{color, 0}
+			case Braille:
+				glyph, stylePen = braille(colors)
+			default:
+				glyph, stylePen = halfBlock(colors[0], colors[1])
+			}
+		}
+		if current != stylePen {
+			fg, bg := ink[stylePen.foreground], paper[stylePen.background]
+			if light {
+				switch stylePen.foreground {
+				case 1:
+					fg = "37"
+				case 10:
+					fg = "30"
+				}
+				if stylePen.background == 1 {
+					bg = "47"
+				}
+			}
+			row.WriteString("\x1b[" + fg + ";" + bg + "m")
+			current = stylePen
+		}
+		row.WriteRune(glyph)
+	}
+	return strings.TrimRight(row.String(), " ")
 }
 
 func intFloor(x float64) int {

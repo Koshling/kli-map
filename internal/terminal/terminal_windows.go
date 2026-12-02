@@ -29,7 +29,12 @@ type inputRecord struct {
 	modifiers                      uint32
 }
 
-func Open() (*Session, error) {
+type mouseRecord struct {
+	position                  coord
+	buttons, modifiers, flags uint32
+}
+
+func Open(wantMouse bool) (*Session, error) {
 	in, out := os.Stdin.Fd(), os.Stdout.Fd()
 	var inputMode, outputMode uint32
 	if err := syscall.GetConsoleMode(syscall.Handle(in), &inputMode); err != nil {
@@ -47,8 +52,12 @@ func Open() (*Session, error) {
 	if err := change(out, outputMode|5); err != nil {
 		return nil, err
 	}
-	if err := change(in, inputMode&^(2|4)); err != nil {
-		return nil, errors.Join(err, change(out, outputMode))
+	const mouseMode, extendedFlags, quickEdit, vtInput = 0x10, 0x80, 0x40, 0x200
+	mouse := wantMouse && change(in, (inputMode|mouseMode|extendedFlags)&^(2|4|quickEdit|vtInput)) == nil
+	if !mouse {
+		if err := change(in, inputMode&^(2|4|vtInput)); err != nil {
+			return nil, errors.Join(err, change(out, outputMode))
+		}
 	}
 	return session(func() (int, int, error) {
 		var info consoleScreen
@@ -58,7 +67,9 @@ func Open() (*Session, error) {
 		return int(info.right) - int(info.left) + 1, int(info.bottom) - int(info.top) + 1, nil
 	}, func() error {
 		return errors.Join(change(in, inputMode), change(out, outputMode))
-	}, func(keys chan<- rune, stop <-chan struct{}) {
+	}, func(events chan<- Event, stop <-chan struct{}) {
+		var decoder utf16Input
+		var buttons uint32
 		for {
 			select {
 			case <-stop:
@@ -77,10 +88,26 @@ func Open() (*Session, error) {
 			if ok, _, _ := read.Call(in, uintptr(unsafe.Pointer(&record)), 1, uintptr(unsafe.Pointer(&count))); ok == 0 {
 				return
 			}
-			if count == 0 || record.kind != 1 || record.down == 0 {
+			if count == 0 {
 				continue
 			}
-			key := rune(record.unicode)
+			if record.kind == 2 && mouse {
+				m := (*mouseRecord)(unsafe.Pointer(&record.down))
+				action := mouseEvent(*m, &buttons)
+				if action != 0 {
+					var info consoleScreen
+					if ok, _, _ := consoleInfo.Call(out, uintptr(unsafe.Pointer(&info))); ok != 0 {
+						if !send(events, stop, Event{Pointer: action, X: int(m.position.x) - int(info.left), Y: int(m.position.y) - int(info.top)}) {
+							return
+						}
+					}
+				}
+				continue
+			}
+			if record.kind != 1 || record.down == 0 {
+				continue
+			}
+			key := decoder.feed(record.unicode)
 			switch record.virtual {
 			case 0x25:
 				key = Left
@@ -91,9 +118,37 @@ func Open() (*Session, error) {
 			case 0x28:
 				key = Down
 			}
-			if key != 0 && !send(keys, stop, key) {
-				return
+			if key != 0 {
+				for range max(1, record.repeat) {
+					if !send(events, stop, Event{Key: key}) {
+						return
+					}
+				}
 			}
 		}
-	})
+	}, "", "")
+}
+
+func mouseEvent(m mouseRecord, buttons *uint32) Pointer {
+	pressed := m.buttons &^ *buttons
+	*buttons = m.buttons & 0xffff
+	switch m.flags {
+	case 0, 2:
+		switch {
+		case pressed&1 != 0:
+			return Select
+		case pressed&2 != 0:
+			return Inspect
+		}
+	case 1:
+		return Move
+	case 4:
+		if int16(m.buttons>>16) > 0 {
+			return ZoomIn
+		}
+		if int16(m.buttons>>16) < 0 {
+			return ZoomOut
+		}
+	}
+	return 0
 }

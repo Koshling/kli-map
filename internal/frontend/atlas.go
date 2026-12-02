@@ -15,6 +15,10 @@ type Options struct {
 	Seed           uint64
 	Style          render.MapStyle
 	Voronoi        bool
+	Light          bool
+	NoAnimation    bool
+	NoColor        bool
+	SaveSeed       func(uint64) error
 }
 
 type landKind uint8
@@ -55,6 +59,7 @@ type atlasFrame struct {
 	surface []int
 	groups  map[backend.ID]mapShape
 	marks   map[int]uint8
+	markIDs map[int]backend.ID
 	fit     render.MapBounds
 }
 
@@ -67,6 +72,8 @@ type atlasState struct {
 	recent    []backend.ID
 	rootQueue []backend.Volume
 	progress  *backend.Snapshot
+	pathDirty bool
+	ui        atlasUI
 }
 
 func newAtlas(options Options) *atlasState {
@@ -82,6 +89,7 @@ func (m *atlasState) refresh(volumes []backend.Volume) {
 		}
 	}
 	m.snapshots, m.recent, m.frame = roots, nil, nil
+	m.pathDirty = true
 	m.rootQueue = slices.Clone(volumes)
 }
 
@@ -108,12 +116,27 @@ func (m *atlasState) save(view backend.Snapshot) {
 			}
 		}
 		m.recent = append(m.recent, id)
-		if len(m.recent) > 12 {
+		entries := 0
+		for _, recent := range m.recent {
+			entries += snapshotEntries(m.snapshots[recent])
+		}
+		// Keep the newest snapshot even for a directory with many entries.
+		// Older snapshots can be surveyed again on explicit navigation.
+		for len(m.recent) > 12 || len(m.recent) > 1 && entries > 65536 {
+			entries -= snapshotEntries(m.snapshots[m.recent[0]])
 			delete(m.snapshots, m.recent[0])
 			m.recent = m.recent[1:]
 		}
 	}
 	m.frame = nil
+}
+
+func snapshotEntries(view backend.Snapshot) int {
+	count := len(view.Children)
+	for _, preview := range view.Previews {
+		count += len(preview.Children)
+	}
+	return count
 }
 
 func territorySeed(seed uint64, id backend.ID, kind landKind) uint64 {
@@ -194,6 +217,8 @@ func territoryWeights(view backend.Snapshot, v backend.Volume, root, used bool) 
 		}
 	} else if attributed == 0 {
 		children = append(children, land{id: view.Current.ID, kind: background, weight: 1})
+	} else if view.Limited && attributed < float64(view.Current.Bytes) {
+		children = append(children, land{id: view.Current.ID, kind: unattributed, weight: float64(view.Current.Bytes) - attributed})
 	} else if unknownState(view.Current.State) && unknown == 0 {
 		children = append(children, land{id: view.Current.ID, kind: unknownLand, weight: attributed * .025})
 	}
@@ -278,7 +303,10 @@ func (m *atlasState) build(volumes []backend.Volume, target backend.ID, view bac
 	if target.Volume == "" {
 		b.world(volumes)
 	} else {
-		shape := m.path[len(m.path)-1]
+		shape := baseShape()
+		if len(m.path) > 0 {
+			shape = m.path[len(m.path)-1]
+		}
 		for _, v := range volumes {
 			if v.ID == target.Volume {
 				b.partition(shape.cells(), view, v, true, true)
@@ -313,7 +341,8 @@ func (b *atlasBuilder) world(volumes []backend.Volume) {
 	}
 	// An unknown capacity gets a locator, just as a volume below one cell does.
 	cells := baseShape().cells()
-	sites := sitesFor(regions, mapCells*36/100, b.options.Seed)
+	landPercent := 33 + int(mix(b.options.Seed)%7)
+	sites := sitesFor(regions, mapCells*landPercent/100, b.options.Seed)
 	chooseCenters(sites, cells, true)
 	coast := grow(sites, cells, b.field, true)
 	parts := make([][]int, len(sites))
@@ -343,7 +372,7 @@ func (b *atlasBuilder) world(volumes []backend.Volume) {
 		if !found {
 			view.Current.ID = v.Root()
 		}
-		b.partition(parts[i], view, v, false, false)
+		b.partition(parts[i], view, v, true, false)
 	}
 }
 
@@ -403,8 +432,8 @@ func (b *atlasBuilder) partition(cells []int, view backend.Snapshot, v backend.V
 			if r.id == parent || len(parts[i]) < 64 {
 				continue
 			}
-			if child, ok := b.snapshots[r.id]; ok {
-				b.partition(parts[i], child, v, false, false)
+			if child, ok := b.snapshot(r.id); ok {
+				b.partition(parts[i], child, v, true, false)
 				for _, p := range parts[i] {
 					for _, n := range neighbors(p) {
 						if n < 0 || owners[n] != i {
@@ -479,16 +508,30 @@ func (b *atlasBuilder) addMark(cells []int, r land, color uint8) int {
 	// Probe absolute coordinates. Changes to weights, territory state or
 	// other markers leave this ID's locator alone while the cell is eligible.
 	seed := territorySeed(b.options.Seed, r.id, political)
+	if b.markIDs == nil {
+		b.markIDs = make(map[int]backend.ID)
+	}
+	place := func(p int) bool {
+		if id, taken := b.markIDs[p]; taken && id != r.id {
+			return false
+		}
+		b.markIDs[p], b.marks[p] = r.id, color
+		return true
+	}
 	for i := range 128 {
 		p := int(mix(seed+uint64(i)) % mapCells)
-		if _, ok := slices.BinarySearch(cells, p); ok {
-			b.marks[p] = color
+		if _, ok := slices.BinarySearch(cells, p); ok && place(p) {
 			return p
 		}
 	}
-	p := cells[seed%uint64(len(cells))]
-	b.marks[p] = color
-	return p
+	start := int(seed % uint64(len(cells)))
+	for i := range len(cells) {
+		p := cells[(start+i)%len(cells)]
+		if place(p) {
+			return p
+		}
+	}
+	return -1
 }
 
 func baseShape() mapShape {
