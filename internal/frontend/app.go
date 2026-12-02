@@ -160,7 +160,7 @@ func Run(ctx context.Context, terminalSession *terminal.Session, out io.Writer, 
 			a.accept(update)
 			dirty = true
 		case <-scheduled:
-			if !a.busy() {
+			if a.pending == nil && a.result == nil {
 				a.queue(request{kind: discover})
 				dirty = true
 			}
@@ -169,7 +169,10 @@ func Run(ctx context.Context, terminalSession *terminal.Session, out io.Writer, 
 				ch := make(chan result, 1)
 				discoveryAtPoll = a.discoveryGeneration
 				devices = ch
-				go func() { v, err := List(monitorCtx, false); ch <- result{volumes: v, err: err} }()
+				go func() {
+					v, err := List(monitorCtx, false)
+					ch <- result{volumes: v, err: err}
+				}()
 			}
 		case update := <-devices:
 			devices = nil
@@ -362,9 +365,10 @@ func (a *app) accept(r result) {
 			}
 		} else if a.target.Volume != "" {
 			a.target, a.index, a.offset = backend.ID{}, 0, 0
+			a.view, a.file = backend.Snapshot{}, nil
 			if a.atlas != nil {
 				a.atlas.path = nil
-				a.atlas.ui.selected = backend.ID{}
+				a.atlas.ui = atlasUI{}
 			}
 			a.message = "Selected volume is no longer available"
 			a.nextRoot()
@@ -455,7 +459,7 @@ func (a *app) open(v backend.Volume, id backend.ID) {
 	if a.atlas != nil {
 		if preview, ok := a.atlas.snapshot(id); ok && !a.atlas.rootWaiting(v.Root()) {
 			a.view = preview
-			if preview.Current.State == backend.Complete && !preview.Limited && len(preview.Children) == 0 {
+			if preview.Current.State == backend.Complete && !preview.Limited && (len(preview.Children) == 0 || preview.LeafComplete) {
 				a.stop()
 				return
 			}

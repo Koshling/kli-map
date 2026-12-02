@@ -451,8 +451,11 @@ func TestAtlasRefreshReturnsFromMissingDirectory(t *testing.T) {
 	}
 	a.start(t.Context())
 	a.accept(result{view: &backend.Snapshot{Current: backend.Territory{ID: id, State: backend.Unavailable}, Missing: true}, final: true})
-	if a.target != v.Root() || a.busy() || !strings.Contains(a.message, "no longer available") {
+	if a.target != v.Root() || !strings.Contains(a.message, "no longer available") {
 		t.Fatal("a missing directory should return to the nearest available parent")
+	}
+	if a.pending == nil || a.pending.kind != scanRoot || a.pending.volume.ID == v.ID {
+		t.Fatal("returning to the parent lost the remaining volume refresh")
 	}
 	a.atlasFrame()
 	if len(a.atlas.path) != 1 {
@@ -520,6 +523,22 @@ func TestDeviceChangesDuringSurvey(t *testing.T) {
 	for id := range a.atlas.snapshots {
 		if id.Volume == a.job.id.Volume {
 			t.Fatal("removed device snapshot retained")
+		}
+	}
+}
+
+func TestOpenReusesOnlyCompleteLeafPreview(t *testing.T) {
+	for _, tc := range []struct{ leaf, limited, wantScan bool }{{true, false, false}, {true, true, true}, {false, false, true}} {
+		a := demoAtlas(false)
+		v := a.volumes[0]
+		id := backend.ID{Volume: v.ID, Path: "leaf"}
+		view := backend.Snapshot{Current: backend.Territory{ID: id, Kind: backend.Directory, State: backend.Complete}, Children: []backend.Territory{{Name: "item", Kind: backend.File}}, LeafComplete: tc.leaf, Limited: tc.limited}
+		root := a.atlas.snapshots[v.Root()]
+		root.Previews = []backend.Snapshot{view}
+		a.atlas.save(root)
+		a.open(v, id)
+		if (a.pending != nil) != tc.wantScan || a.view.Current.ID != id {
+			t.Fatalf("leaf=%t limited=%t pending=%v", tc.leaf, tc.limited, a.pending)
 		}
 	}
 }

@@ -154,6 +154,7 @@ const searchLimit = 32
 
 func (a *app) searchAtlas() {
 	u := &a.atlas.ui
+	clear(u.results)
 	u.results = u.results[:0]
 	query := strings.ToLower(u.query)
 	if query == "" {
@@ -175,15 +176,19 @@ func (a *app) searchAtlas() {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return idLess(ids[i], ids[j]) })
+	search := func(view backend.Snapshot) bool {
+		for _, node := range view.Children {
+			add(node)
+			if len(u.results) >= searchLimit {
+				return true
+			}
+		}
+		return false
+	}
 	for _, id := range ids {
 		view := a.atlas.snapshots[id]
-		for _, list := range append([]backend.Snapshot{view}, view.Previews...) {
-			for _, node := range list.Children {
-				add(node)
-				if len(u.results) >= searchLimit {
-					return
-				}
-			}
+		if search(view) || slices.ContainsFunc(view.Previews, search) {
+			return
 		}
 	}
 }

@@ -93,6 +93,9 @@ func scan(ctx context.Context, volume Volume, target ID, mode SizeMode, publish 
 		issues := s.snapshot.Issues
 		kind, err := s.visit(dir, entry{name: node.Name, kind: node.Kind}, index, 1)
 		node.Kind, node.State = kind, childState(kind, err, issues != s.snapshot.Issues, s.ctx.Err() != nil)
+		if node.State == Unavailable {
+			s.snapshot.UnavailableChildren++
+		}
 	}
 	var stable entryHeap
 	readErr := s.each(dir, func(e entry) {
@@ -100,6 +103,7 @@ func scan(ctx context.Context, volume Volume, target ID, mode SizeMode, publish 
 		if e.kind == Link || e.kind == Special {
 			child.State = Excluded
 		}
+		s.snapshot.ChildCount++
 		index := len(s.snapshot.Children)
 		s.snapshot.Children = append(s.snapshot.Children, child)
 		if preview {

@@ -194,7 +194,7 @@ func (a *app) atlasRows(width, height int, phase int) []string {
 			status += " / " + a.view.SurveyedAt.Local().Format("15:04:05")
 		}
 		if a.view.Limited {
-			status += " / largest entries"
+			status = fmt.Sprintf("%d/%d shown, %d unavailable / %s", len(a.view.Children), a.view.ChildCount, a.view.UnavailableChildren, status)
 		}
 		if a.busy() && (a.pending != nil && a.pending.kind != detail || a.result != nil && !a.discard && a.job.kind == scan) {
 			status = "Surveying / " + string(a.mode)

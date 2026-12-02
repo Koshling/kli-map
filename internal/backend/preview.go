@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"container/heap"
 	"os"
-	"slices"
 )
 
 // Mutable hard-link contributions stay in fixed slots until the survey ends.
@@ -33,7 +32,10 @@ func rank(a, b Territory) int {
 func (h *entryHeap) keep(view *Snapshot, at, limit int) int {
 	h.nodes = view.Children
 	if h.Len() < limit {
-		heap.Push(h, at)
+		h.slots = append(h.slots, at)
+		if len(h.slots) == limit {
+			heap.Init(h)
+		}
 		return at
 	}
 	view.Limited = true
@@ -52,8 +54,14 @@ func limitChildren(view *Snapshot, limit int) {
 	if len(view.Children) <= limit {
 		return
 	}
-	slices.SortFunc(view.Children, rank)
-	view.Children = slices.Clone(view.Children[:limit])
+	var ranked entryHeap
+	retained := Snapshot{Children: make([]Territory, 0, limit+1)}
+	for _, child := range view.Children {
+		at := len(retained.Children)
+		retained.Children = append(retained.Children, child)
+		ranked.keep(&retained, at, limit)
+	}
+	view.Children = retained.Children
 	view.Limited = true
 }
 
@@ -64,7 +72,7 @@ const (
 
 func (s *traversal) surveyPreview(dir *os.File, child int) error {
 	parent := s.snapshot.Children[child]
-	view := &Snapshot{Current: parent, Mode: s.snapshot.Mode}
+	view := &Snapshot{Current: parent, Mode: s.snapshot.Mode, LeafComplete: true}
 	s.active = view
 	var stable entryHeap
 	s.linkedDirectory = false
@@ -76,6 +84,13 @@ func (s *traversal) surveyPreview(dir *os.File, child int) error {
 		kind, err := s.visit(dir, e, child, 2)
 		node := &view.Children[s.sub]
 		node.Kind, node.State = kind, childState(kind, err, issues != s.snapshot.Issues, s.ctx.Err() != nil)
+		view.ChildCount++
+		if node.State == Unavailable {
+			view.UnavailableChildren++
+		}
+		if kind == Directory || s.linkedEntry {
+			view.LeafComplete = false
+		}
 		if s.linkedEntry {
 			s.linkedDirectory = true
 		} else {

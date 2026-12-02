@@ -97,3 +97,39 @@ func TestLargeBoundedSummary(t *testing.T) {
 		t.Fatal("large summary omitted a larger entry")
 	}
 }
+
+func TestAtlasRootMatchesFullSurvey(t *testing.T) {
+	v := testVolume(t)
+	for i := range 4100 {
+		write(t, filepath.Join(v.root, fmt.Sprintf("tiny-%04d", i)), "x")
+	}
+	path := filepath.Join(v.root, "z-large")
+	write(t, path, strings.Repeat("x", 4096))
+	if err := os.Link(path, filepath.Join(v.root, "a-owner")); err != nil {
+		t.Fatal(err)
+	}
+	full := Scan(t.Context(), v, v.Root(), Logical, nil)
+	atlas := ScanAtlas(t.Context(), v, v.Root(), Logical, nil)
+	if !atlas.Limited || atlas.ChildCount != len(full.Children) || len(atlas.Children) != 4096 || atlas.Current != full.Current || atlas.Visited != full.Visited {
+		t.Fatalf("root counts=%d retained=%d atlas bytes=%d reference=%d", atlas.ChildCount, len(atlas.Children), atlas.Current.Bytes, full.Current.Bytes)
+	}
+	if got := childrenByName(atlas)["a-owner"]; got.Bytes != 4096 || !got.Shared {
+		t.Fatalf("link owner=%+v", got)
+	}
+}
+
+func BenchmarkAtlasWideSurvey(b *testing.B) {
+	v := testVolume(b)
+	for i := range 8192 {
+		write(b, filepath.Join(v.root, fmt.Sprintf("entry-%05d", i)), "x")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		view := ScanAtlas(b.Context(), v, v.Root(), Logical, nil)
+		if view.Current.Bytes != 8192 || view.Current.State != Complete {
+			b.Fatal("incomplete wide survey")
+		}
+		b.ReportMetric(float64(len(view.Children)), "retained/op")
+	}
+}
