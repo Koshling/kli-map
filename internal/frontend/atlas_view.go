@@ -11,11 +11,31 @@ import (
 )
 
 func (a *app) nextRoot() {
-	if a.atlas == nil {
+	m := a.atlas
+	if m == nil {
 		return
 	}
-	if len(a.atlas.rootQueue) != 0 {
-		v := a.atlas.rootQueue[0]
+	if id := m.ui.refresh; id.Volume != "" && id == a.target {
+		m.ui.refresh = backend.ID{}
+		if v, ok := a.volume(id.Volume); ok {
+			if id.Path == "" && m.rootWaiting(id) {
+				a.pending = &request{kind: scanRoot, volume: v, id: id}
+				return
+			}
+			if id.Path != "" {
+				if view, ok := m.snapshot(id); ok && reusableLeaf(view) && !m.rootWaiting(v.Root()) {
+					a.view = view
+					m.save(view)
+					a.showEmptyAtlas()
+				} else {
+					a.pending = &request{kind: scan, volume: v, id: id}
+					return
+				}
+			}
+		}
+	}
+	if len(m.rootQueue) != 0 {
+		v := m.rootQueue[0]
 		a.pending = &request{kind: scanRoot, volume: v, id: v.Root()}
 	}
 }
@@ -32,9 +52,15 @@ func (a *app) cancelAtlas() {
 	if r.kind != scan && r.kind != scanRoot {
 		return
 	}
+	if cached := m.snapshots[r.id].Cached || r.id == a.target && a.view.Cached; cached && (progress == nil || !progress.AccessDenied) {
+		return
+	}
 	if progress != nil {
 		markCanceled(progress)
 		m.save(*progress)
+		if r.id.Path == "" && progress.AccessDenied {
+			a.saveRoot(*progress)
+		}
 		if r.id == a.target {
 			old := a.selectedID()
 			a.view = *progress
@@ -99,7 +125,7 @@ func (a *app) picture(f *atlasFrame) render.Map {
 		}
 		return f.surface[y*mapWidth+x]
 	}
-	m := render.Map{Monochrome: a.atlas.options.NoColor, Bounds: f.fit, Sample: func(x, y int) uint8 {
+	m := render.Map{Monochrome: a.atlas.options.NoColor, Bounds: f.fit, Region: index, Sample: func(x, y int) uint8 {
 		i := index(x, y)
 		if i == 0 {
 			return 0
@@ -107,7 +133,7 @@ func (a *app) picture(f *atlasFrame) render.Map {
 		r := f.land[i-1]
 		// In the rare case where all political colors are used by
 		// neighbors, draw a thin boundary between the same-color owners.
-		if r.kind == political {
+		if r.kind == political && !a.atlas.options.NoColor {
 			for _, n := range neighbors(y*mapWidth + x) {
 				if n >= 0 {
 					j := f.surface[n]
@@ -150,6 +176,9 @@ func (a *app) picture(f *atlasFrame) render.Map {
 		if r.id.Path != "" {
 			name = idName(r.id)
 		}
+		if r.file {
+			name = "* " + name
+		}
 		m.Labels = append(m.Labels, render.MapLabel{Owner: i + 1, X: r.center % mapWidth, Y: r.center / mapWidth, Text: name})
 	}
 	return m
@@ -164,7 +193,7 @@ func (a *app) atlasRows(width, height int, phase int) []string {
 	if a.demo {
 		title += "   SYNTHETIC DEMO"
 	}
-	if width < 40 || height < 10 {
+	if width < 39 || height < 10 {
 		a.atlas.ui.projection = nil
 		return []string{render.Fit(title, width), render.Fit("Resize terminal   Q quit", width)}[:min(height, 2)]
 	}
@@ -177,7 +206,11 @@ func (a *app) atlasRows(width, height int, phase int) []string {
 	if m.options.Voronoi {
 		algorithm = "Voronoi"
 	}
-	rows[0] = splitRow(title, area+" / "+string(m.options.Style)+" / "+algorithm, width)
+	if a.demo && width/2-2 < len(title) {
+		rows[0] = render.Styled("1;36", render.Fit(title, width))
+	} else {
+		rows[0] = splitRow(title, area+" / "+string(m.options.Style)+" / "+algorithm, width)
+	}
 	heading := "World"
 	status := string(a.mode) + " file sizes"
 	if a.target.Volume != "" {
@@ -188,6 +221,9 @@ func (a *app) atlasRows(width, height int, phase int) []string {
 				level = "Region"
 			}
 		}
+		if a.view.Cached {
+			level += " / cached"
+		}
 		heading = level + " / " + a.heading(phase)
 		status = a.view.Current.State.String() + " / " + status
 		if !a.view.SurveyedAt.IsZero() {
@@ -196,20 +232,39 @@ func (a *app) atlasRows(width, height int, phase int) []string {
 		if a.view.Limited {
 			status = fmt.Sprintf("%d/%d shown, %d unavailable / %s", len(a.view.Children), a.view.ChildCount, a.view.UnavailableChildren, status)
 		}
-		root, surveying := a.rootSurvey()
-		if a.busy() && (a.pending != nil && a.pending.kind != detail || a.result != nil && !a.discard && a.job.kind == scan || surveying && root == a.target) {
+		job := a.job
+		if a.pending != nil {
+			job = *a.pending
+		}
+		switch {
+		case a.busy() && job.kind == discover:
+			status = "Discovering local volumes"
+		case a.busy() && job.id == a.target && (job.kind == scan || job.kind == scanRoot):
 			status = "Surveying / " + string(a.mode)
 			if !a.view.SurveyedAt.IsZero() {
 				status += " / showing " + a.view.SurveyedAt.Local().Format("15:04:05")
 			}
+		case m.ui.refresh == a.target:
+			status = "Awaiting survey / " + string(a.mode)
 		}
-	} else if a.busy() {
-		status = "Surveying local volumes"
-		if a.job.kind == scanRoot && a.result != nil && !a.discard {
-			status = "Surveying " + a.job.volume.Name
+	} else {
+		cached := 0
+		for _, v := range a.volumes {
+			if m.snapshots[v.Root()].Cached {
+				cached++
+			}
+		}
+		if cached > 0 {
+			heading = fmt.Sprintf("World / %d cached", cached)
+		}
+		if a.busy() {
+			status = "Surveying local volumes"
+			if a.job.kind == scanRoot && a.result != nil && !a.discard {
+				status = "Surveying " + a.job.volume.Name
+			}
 		}
 	}
-	if m.progress != nil {
+	if m.progress != nil && (a.target.Volume == "" || m.progress.Current.ID == a.target) {
 		status += fmt.Sprintf(" / %d visited", m.progress.Visited)
 	}
 	rows[1] = splitRow(heading, status, width)
@@ -240,6 +295,9 @@ func (a *app) atlasRows(width, height int, phase int) []string {
 		rows[height-2] = render.Styled("33", render.Fit(message, width))
 	}
 	controls := "Arrows move  +/- zoom  K info  / search  ? keys  Q quit"
+	if width < len(controls) {
+		controls = "Arrows  +/-  K info  / search  Q quit"
+	}
 	rows[height-1] = render.Fit(controls, width)
 	if u.panel != panelNone {
 		a.drawAtlasPanel(rows, width, phase)
@@ -254,7 +312,7 @@ func splitRow(left, right string, width int) string {
 }
 
 func (a *app) atlasSelection() string {
-	if a.count() == 0 && a.target.Volume != "" && a.view.Current.State == backend.Complete {
+	if a.count() == 0 && a.target.Volume != "" && a.view.Current.State == backend.Complete && !a.view.Cached {
 		return "Empty directory"
 	}
 	if a.selectedID() == (backend.ID{}) {
@@ -277,10 +335,14 @@ func (a *app) atlasSelection() string {
 		return idName(id)
 	}
 	size := ""
+	source := ""
+	if view, _ := a.atlas.snapshot(id.Parent()); view.Cached {
+		source = "   cached"
+	}
 	if child.Bytes > 0 || child.State == backend.Complete {
 		size = "   " + formatBytes(child.Bytes) + " measured"
 	}
-	return fmt.Sprintf("%s   %s   %s%s", child.Name, child.Kind, child.State, size)
+	return fmt.Sprintf("%s   %s   %s%s%s", child.Name, child.Kind, child.State, source, size)
 }
 
 // Preview renders one synthetic frame without opening a terminal session.
@@ -308,10 +370,12 @@ func PreviewScene(out io.Writer, width, height int, mode backend.SizeMode, optio
 		case "info":
 			a.atlas.ui.selected = archive
 			a.atlas.ui.panel, a.atlas.ui.inspected = panelInfo, archive
-		case "continent", "country", "empty":
+		case "continent", "country", "region", "empty":
 			a.target = v.Root()
 			if scene == "country" {
 				a.target = archive
+			} else if scene == "region" {
+				a.target.Path = "Archives/Atlas"
 			} else if scene == "empty" {
 				a.target.Path = "Empty"
 			}

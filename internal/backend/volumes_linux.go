@@ -22,6 +22,7 @@ type mountInfo struct {
 	id, parent         int
 	device, root, path string
 	filesystem, source string
+	options            string
 }
 
 var mountEscapes = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
@@ -44,6 +45,7 @@ func readMounts(r io.Reader) ([]mountInfo, error) {
 		mounts = append(mounts, mountInfo{
 			id: id, parent: parent, device: fields[2], root: mountEscapes.Replace(fields[3]),
 			path: mountEscapes.Replace(fields[4]), filesystem: fs[0], source: mountEscapes.Replace(fs[1]),
+			options: fields[5] + " " + fs[2],
 		})
 	}
 	return mounts, scan.Err()
@@ -129,7 +131,8 @@ func Volumes(ctx context.Context) ([]Volume, error) {
 			return a.path < b.path
 		})
 		first := group[0]
-		v := Volume{ID: key, Name: first.path, Filesystem: first.filesystem, root: first.path, mountID: first.id}
+		v := Volume{ID: key, Name: first.path, Filesystem: first.filesystem, root: first.path, mountID: first.id,
+			mountParameters: first.device + "\x00" + first.root + "\x00" + first.options}
 		v.Removable = removableBlockDevice(first.device, first.filesystem)
 		for _, m := range group {
 			if err := ctx.Err(); err != nil {
@@ -146,6 +149,7 @@ func Volumes(ctx context.Context) ([]Volume, error) {
 				continue
 			}
 			v.Name, v.root, v.mountID, v.spaceIssue = m.path, m.path, m.id, ""
+			v.mountParameters = m.device + "\x00" + m.root + "\x00" + m.options
 		}
 		slices.Sort(v.Mounts)
 		v.Mounts = slices.Compact(v.Mounts)

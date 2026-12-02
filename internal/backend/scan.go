@@ -298,6 +298,7 @@ func (s *traversal) progress() {
 
 func (s *traversal) problem(err error) {
 	s.snapshot.Issues++
+	s.snapshot.AccessDenied = s.snapshot.AccessDenied || errors.Is(err, os.ErrPermission)
 	if s.snapshot.Issue == "" {
 		s.snapshot.Issue = err.Error()
 	}

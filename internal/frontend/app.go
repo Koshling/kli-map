@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"slices"
 	"time"
 
@@ -33,6 +34,7 @@ type request struct {
 
 type result struct {
 	volumes []backend.Volume
+	cached  map[backend.ID]backend.Snapshot
 	view    *backend.Snapshot
 	file    *backend.Details
 	err     error
@@ -56,6 +58,10 @@ type app struct {
 	cancel              context.CancelFunc
 	discard             bool
 	atlas               *atlasState
+	cache               *backend.SurveyCache
+	cacheRead           bool
+	surveys             map[backend.ID]backend.Snapshot
+	cacheUpdates        chan cacheUpdate
 }
 
 func List(ctx context.Context, demo bool) ([]backend.Volume, error) {
@@ -71,6 +77,10 @@ func Run(ctx context.Context, terminalSession *terminal.Session, out io.Writer, 
 	a := app{mode: mode, demo: options.Demo, pending: &request{kind: discover}}
 	if !options.FileDemo {
 		a.atlas = newAtlas(options)
+		if !options.Demo && !options.NoCache {
+			stopCache := a.startCache()
+			defer stopCache()
+		}
 	}
 	resize := time.NewTicker(250 * time.Millisecond)
 	defer resize.Stop()
@@ -202,15 +212,8 @@ func (a *app) updateDevices(volumes []backend.Volume) bool {
 	for _, v := range volumes {
 		current[v.ID] = v
 	}
-	changed := len(volumes) != len(a.volumes)
-	invalid := make(map[string]bool)
-	for _, old := range a.volumes {
-		v, ok := current[old.ID]
-		if !ok || !old.SameMount(v) {
-			invalid[old.ID] = true
-			changed = true
-		}
-	}
+	invalid := changedMounts(a.volumes, volumes)
+	changed := len(volumes) != len(a.volumes) || len(invalid) != 0
 	for _, v := range volumes {
 		if _, ok := a.volume(v.ID); !ok || invalid[v.ID] {
 			changed = true
@@ -223,6 +226,7 @@ func (a *app) updateDevices(volumes []backend.Volume) bool {
 	}
 	selected := a.selectedID()
 	a.volumes = volumes
+	a.forgetMounts(invalid)
 	for id := range m.snapshots {
 		if invalid[id.Volume] {
 			delete(m.snapshots, id)
@@ -238,7 +242,9 @@ func (a *app) updateDevices(volumes []backend.Volume) bool {
 		a.discard = true
 		m.progress = nil
 	}
-	if invalid[a.target.Volume] && current[a.target.Volume].ID != "" && a.target.Path != "" {
+	if invalid[a.target.Volume] && current[a.target.Volume].ID != "" {
+		v := current[a.target.Volume]
+		a.view = scanningView(v, a.target, a.mode)
 		m.ui.refresh = a.target
 	}
 	if invalid[a.target.Volume] && current[a.target.Volume].ID == "" {
@@ -250,6 +256,9 @@ func (a *app) updateDevices(volumes []backend.Volume) bool {
 		a.message = "Selected volume is no longer available"
 	}
 	m.ui.infoLines = nil
+	if invalid[m.ui.found.ID.Volume] {
+		m.ui.found = backend.Territory{}
+	}
 	if m.ui.inspected.Volume != "" && invalid[m.ui.inspected.Volume] {
 		m.ui.panel = panelNone
 		m.ui.inspected = backend.ID{}
@@ -300,11 +309,18 @@ func (a *app) start(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
 	ch := make(chan result, 1)
 	a.result, a.cancel = ch, cancel
+	cache := a.cache
+	if a.cacheRead {
+		cache = nil
+	}
 	go func(mode backend.SizeMode, demo, atlas bool) {
 		final := result{final: true}
 		switch req.kind {
 		case discover:
 			final.volumes, final.err = List(ctx, demo)
+			if cache != nil && final.err == nil {
+				final.cached = cache.Load(ctx, final.volumes)
+			}
 		case scan, scanRoot:
 			var view backend.Snapshot
 			if demo {
@@ -371,6 +387,11 @@ func (a *app) accept(r result) {
 	if r.err != nil {
 		a.message = r.err.Error()
 	}
+	if a.atlas != nil && a.job.id.Path != "" && r.final &&
+		(errors.Is(r.err, os.ErrPermission) || errors.Is(r.err, os.ErrNotExist) ||
+			r.view != nil && (r.view.AccessDenied || r.view.Missing)) {
+		a.invalidateRootEstimate(a.job.volume)
+	}
 	switch a.job.kind {
 	case discover:
 		if r.err != nil {
@@ -378,15 +399,38 @@ func (a *app) accept(r result) {
 			return
 		}
 		old := a.selectedID()
+		invalid := changedMounts(a.volumes, r.volumes)
 		a.volumes = r.volumes
 		if a.atlas != nil {
-			a.atlas.refresh(r.volumes)
+			a.atlas.refresh(r.volumes, invalid)
+			a.forgetMounts(invalid)
+			if !a.cacheRead {
+				a.cacheRead = true
+				for id, view := range r.cached {
+					a.atlas.save(view)
+					a.surveys[id] = view
+				}
+			}
+			a.atlas.ui.found = backend.Territory{}
+			if invalid[a.atlas.ui.inspected.Volume] {
+				a.atlas.ui.panel = panelNone
+				a.atlas.ui.inspected = backend.ID{}
+				a.file = nil
+			}
 		}
 		if v, ok := a.volume(a.target.Volume); ok {
-			if a.atlas == nil || a.target.Path == "" {
+			if a.atlas == nil {
 				a.queue(request{kind: scan, volume: v, id: a.target})
 			} else {
-				a.atlas.ui.refresh = a.target
+				if invalid[v.ID] || a.view.Current.ID != a.target || !viewSeen(a.view) {
+					a.view = scanningView(v, a.target, a.mode)
+					if view, ok := a.atlas.snapshot(a.target); ok {
+						a.view = view
+					}
+				}
+				if a.target.Path != "" {
+					a.atlas.ui.refresh = a.target
+				}
 				a.queue(request{kind: scanRoot, volume: v, id: v.Root()})
 			}
 		} else if a.target.Volume != "" {
@@ -405,6 +449,7 @@ func (a *app) accept(r result) {
 	case scanRoot:
 		if r.view != nil {
 			a.atlas.save(*r.view)
+			a.saveRoot(*r.view)
 			if a.target == a.job.id {
 				a.view = *r.view
 			}
@@ -414,24 +459,7 @@ func (a *app) accept(r result) {
 		}
 		if r.final {
 			a.atlas.finishRoot(a.job.id)
-			if id := a.atlas.ui.refresh; id.Volume == a.job.id.Volume && id.Path != "" && id == a.target {
-				a.atlas.ui.refresh = backend.ID{}
-				a.atlas.pathDirty = true
-				if r.view != nil {
-					if i := slices.IndexFunc(r.view.Previews, func(view backend.Snapshot) bool {
-						return view.Current.ID == id && reusableLeaf(view)
-					}); i >= 0 {
-						a.view = r.view.Previews[i]
-						a.atlas.save(a.view)
-						a.showEmptyAtlas()
-						a.nextRoot()
-						break
-					}
-				}
-				a.queue(request{kind: scan, volume: a.job.volume, id: id})
-			} else {
-				a.nextRoot()
-			}
+			a.nextRoot()
 		}
 	case scan:
 		if r.view != nil {
@@ -445,6 +473,9 @@ func (a *app) accept(r result) {
 			if a.atlas != nil {
 				a.atlas.save(a.view)
 				a.atlas.finishRoot(a.job.id)
+				if a.job.id.Path == "" && r.final {
+					a.saveRoot(a.view)
+				}
 				a.showEmptyAtlas()
 			}
 			a.restoreSelection(old)
@@ -508,39 +539,53 @@ func (a *app) stopNavigationJob() {
 }
 
 func reusableLeaf(view backend.Snapshot) bool {
-	return view.Current.State == backend.Complete && !view.Limited && (len(view.Children) == 0 || view.LeafComplete)
+	return !view.Cached && view.Current.State == backend.Complete && !view.Limited && (len(view.Children) == 0 || view.LeafComplete)
+}
+
+func scanningView(v backend.Volume, id backend.ID, mode backend.SizeMode) backend.Snapshot {
+	name := v.Name
+	if id.Path != "" {
+		name = id.Path
+	}
+	return backend.Snapshot{Current: backend.Territory{ID: id, Name: name, Kind: backend.Directory, State: backend.Scanning}, Mode: mode}
 }
 
 func (a *app) open(v backend.Volume, id backend.ID) {
 	a.target = id
 	a.index, a.offset, a.file = 0, 0, nil
-	name := v.Name
-	if id.Path != "" {
-		name = id.Path
-	}
-	a.view = backend.Snapshot{Current: backend.Territory{ID: id, Name: name, Kind: backend.Directory, State: backend.Scanning}, Mode: a.mode}
+	a.view = scanningView(v, id, a.mode)
 	if a.atlas != nil {
 		a.atlas.frame = nil
+		preview, hasPreview := a.atlas.snapshot(id)
+		if hasPreview {
+			a.view = preview
+		}
 		if root, surveying := a.rootSurvey(); surveying && root == id {
-			if old, ok := a.atlas.snapshots[id]; ok {
-				a.view = old
-			}
 			a.message = ""
 			return
 		}
-		if view, ok := a.atlas.snapshots[id]; ok && !a.atlas.rootWaiting(id) && (view.Current.State == backend.Complete || view.Current.State == backend.Partial || view.Current.State == backend.Unavailable) {
+		if view, ok := a.atlas.snapshots[id]; ok && !view.Cached && !a.atlas.rootWaiting(id) &&
+			(view.Current.State == backend.Complete || view.Current.State == backend.Partial || view.Current.State == backend.Unavailable) {
 			a.stopNavigationJob()
 			a.view, a.message = view, ""
 			return
 		}
-		if preview, ok := a.atlas.snapshot(id); ok && !a.atlas.rootWaiting(v.Root()) {
-			a.view = preview
-			if reusableLeaf(preview) {
+		if hasPreview {
+			if !a.atlas.rootWaiting(v.Root()) && reusableLeaf(preview) {
 				a.stopNavigationJob()
 				a.message = ""
 				return
 			}
+			if _, surveying := a.rootSurvey(); surveying && viewSeen(preview) {
+				a.atlas.ui.refresh = id
+				a.message = ""
+				return
+			}
 		}
+	}
+	if a.atlas != nil && id.Path == "" {
+		a.queue(request{kind: scanRoot, volume: v, id: id})
+		return
 	}
 	a.queue(request{kind: scan, volume: v, id: id})
 }

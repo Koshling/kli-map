@@ -65,6 +65,12 @@ func TestWindowsAccessDenialDoesNotStopScan(t *testing.T) {
 	mkdir(t, sealed)
 	write(t, filepath.Join(sealed, "hidden"), "unavailable")
 	write(t, filepath.Join(v.root, "visible"), "123")
+	cache := SurveyCache{file: filepath.Join(t.TempDir(), "survey.jsonl"), mode: Logical}
+	volumes := []Volume{v}
+	before := ScanAtlas(t.Context(), v, v.Root(), Logical, nil)
+	if err := cache.Save(volumes, map[ID]Snapshot{v.Root(): before}); err != nil {
+		t.Fatal(err)
+	}
 	token, err := syscall.OpenCurrentProcessToken()
 	if err != nil {
 		t.Fatal(err)
@@ -88,11 +94,14 @@ func TestWindowsAccessDenialDoesNotStopScan(t *testing.T) {
 			t.Errorf("restore fixture listing: %v (%s)", err, out)
 		}
 	})
+	if len(cache.Load(t.Context(), volumes)) != 0 {
+		t.Fatal("cache revealed names or sizes from a directory that lost access")
+	}
 	for _, mode := range []SizeMode{Logical, Allocated} {
 		s := ScanAtlas(t.Context(), v, v.Root(), mode, nil)
 		children := childrenByName(s)
 		visible, err := Detail(t.Context(), v, v.Root().child("visible"), mode)
-		if err != nil || s.Current.State != Partial || s.Current.Bytes != visible.Bytes || s.Issues != 1 || children["sealed"].State != Unavailable {
+		if err != nil || s.Current.State != Partial || s.Current.Bytes != visible.Bytes || s.Issues != 1 || !s.AccessDenied || children["sealed"].State != Unavailable {
 			t.Fatalf("%s scan with access-denied child = %+v, detail error: %v", mode, s, err)
 		}
 	}

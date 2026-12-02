@@ -2,12 +2,12 @@
 
 Соберите кандидат в новой папке. Проверьте SHA по PR. Команда запуска указывает на только что собранный файл.
 
-При локальной передаче можно сразу открыть папку рабочего checkout и начать с `git rev-parse HEAD`. Если передан файл `stage7.bundle`, используйте его путь вместо HTTPS-адреса в команде clone.
+При локальной передаче можно сразу открыть папку рабочего checkout и начать с `git rev-parse HEAD`.
 
 ## Windows PowerShell
 
 ~~~powershell
-git clone --branch stage-7-release-audit https://github.com/Koshling/kli-map.git kli-map-rc
+git clone --branch final-v1-polish https://github.com/Koshling/kli-map.git kli-map-rc
 Set-Location kli-map-rc
 git rev-parse HEAD
 go version
@@ -22,7 +22,7 @@ go build -trimpath -o .\kli-map-rc.exe ./cmd/kli-map
 ## Fedora
 
 ~~~sh
-git clone --branch stage-7-release-audit https://github.com/Koshling/kli-map.git kli-map-rc
+git clone --branch final-v1-polish https://github.com/Koshling/kli-map.git kli-map-rc
 cd kli-map-rc
 git rev-parse HEAD
 go version
@@ -45,6 +45,7 @@ go build -trimpath -o ./kli-map-rc ./cmd/kli-map
 6. Проверьте появление и штатное извлечение съёмного накопителя при открытой карте и панели. На Fedora с Btrfs проверьте список точек монтирования. Обход выбирает один корень тома и может не охватить соседние подтома.
 7. Измените seed через G в демо. В реальном режиме G и Enter сохраняют seed в профиле. Проверьте повторный запуск и приоритет явного `--seed`.
 8. Завершите по Q и Ctrl+C из карты, панели и во время обхода. В исходной оболочке проверьте ввод, курсор, цвета и поведение мыши. Для отчёта достаточно ОС, терминала, seed и шагов на синтетических данных.
+9. Запустите атлас повторно после обследования. Проверьте появление стран с пометкой `cached`, вход в континент во время обновления и исчезновение пометки после свежего обхода. Сравните с `--no-cache`. Сведения о расположении файлов и удалении кэша есть в README.
 
 ## Сборки из одного checkout
 

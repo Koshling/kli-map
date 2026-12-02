@@ -67,11 +67,14 @@ type Volume struct {
 	spaceIssue           string
 	root                 string
 	mountID              int
+	mountParameters      string
 }
 
 // SameMount compares identity and traversal metadata, ignoring usage counters.
 func (v Volume) SameMount(other Volume) bool {
-	return v.ID == other.ID && v.root == other.root && v.mountID == other.mountID && v.Name == other.Name && v.Filesystem == other.Filesystem && v.Removable == other.Removable && slices.Equal(v.Mounts, other.Mounts)
+	return v.ID == other.ID && v.root == other.root && v.mountID == other.mountID &&
+		v.mountParameters == other.mountParameters && v.Name == other.Name && v.Filesystem == other.Filesystem &&
+		v.Removable == other.Removable && v.Space.Known == other.Space.Known && slices.Equal(v.Mounts, other.Mounts)
 }
 
 func (v Volume) Root() ID { return ID{Volume: v.ID} }
@@ -121,6 +124,8 @@ type Snapshot struct {
 	Issues       uint64
 	Issue        string
 	Synthetic    bool
+	Cached       bool
+	AccessDenied bool
 	// Previews contains bounded, one-level summaries from the same survey.
 	Previews []Snapshot
 	Limited  bool
