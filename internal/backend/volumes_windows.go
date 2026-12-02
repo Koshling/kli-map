@@ -87,9 +87,11 @@ func windowsVolume(guid string) (Volume, bool) {
 	v.Name = v.Mounts[0]
 	var label [261]uint16
 	var fs [261]uint16
+	var serial, flags uint32
 	ok, _, _ := volumeInfo.Call(uintptr(unsafe.Pointer(&root[0])), uintptr(unsafe.Pointer(&label[0])), uintptr(len(label)),
-		0, 0, 0, uintptr(unsafe.Pointer(&fs[0])), uintptr(len(fs)))
+		uintptr(unsafe.Pointer(&serial)), 0, uintptr(unsafe.Pointer(&flags)), uintptr(unsafe.Pointer(&fs[0])), uintptr(len(fs)))
 	if ok != 0 {
+		v.mountParameters = fmt.Sprintf("%08x:%08x", serial, flags)
 		v.Filesystem = syscall.UTF16ToString(fs[:])
 		if text := syscall.UTF16ToString(label[:]); text != "" {
 			v.Name += " " + text

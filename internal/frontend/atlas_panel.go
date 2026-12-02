@@ -36,12 +36,16 @@ func (a *app) inspectorLines() []string {
 			if a.atlas.options.Style == "braille" {
 				surface = "⠉ free   ⣛ unknown   ⠒ unattributed   ⠳ grouped"
 			}
-			return []string{"Political atlas", surface, "Textures mark territories; blank cells are water", "* locator   # shared locator cell   + cursor", "File measurement: " + string(a.mode)}
+			return []string{"Political atlas", surface, "Textures mark land; blank cells are water", "Boundary lines separate neighboring territories", "* file label or locator   # shared locator   + cursor", "File measurement: " + string(a.mode)}
+		}
+		free := "White land: confirmed free space"
+		if a.atlas.options.Light {
+			free = "Black land: confirmed free space"
 		}
 		return []string{
-			"Political atlas", "Colors mark political territories", "White land: confirmed free space",
+			"Political atlas", "Colors mark political territories", free,
 			"Red: Terra Incognita · Gray: unattributed · Silver: grouped measured", "Terminal background: water",
-			"* locator   # shared locator cell   + cursor", "N lists numbered labels",
+			"* file label or locator   # shared locator   + cursor", "N lists numbered labels",
 			"File measurement: " + string(a.mode),
 		}
 	}
@@ -76,7 +80,11 @@ func (a *app) inspectorLines() []string {
 			lines = append(lines, "Survey: "+node.State.String())
 		}
 		if view, ok := a.atlas.snapshot(id); ok && !view.SurveyedAt.IsZero() {
-			lines = append(lines, "Last survey: "+detailDate(view.SurveyedAt))
+			label := "Last survey: "
+			if view.Cached {
+				label = "Cached survey, unconfirmed: "
+			}
+			lines = append(lines, label+detailDate(view.SurveyedAt))
 		}
 		if a.atlas.rootWaiting(id) {
 			lines = append(lines, "Awaiting updated survey")
@@ -88,6 +96,9 @@ func (a *app) inspectorLines() []string {
 		return []string{idName(id), id.Path, "Metadata unavailable"}
 	}
 	lines := []string{node.Name, id.Path, node.Kind.String() + " / " + node.State.String()}
+	if parent, _ := a.atlas.snapshot(id.Parent()); parent.Cached {
+		lines = append(lines, "Cached survey, unconfirmed: "+detailDate(parent.SurveyedAt))
+	}
 	if node.Bytes != 0 || node.State == backend.Complete {
 		lines = append(lines, "Survey contribution: "+formatBytes(node.Bytes)+" "+string(a.mode))
 	} else {
@@ -267,7 +278,11 @@ func (a *app) drawAtlasPanel(rows []string, width, phase int) {
 			for i, r := range u.frame.land {
 				if number := u.projection.Numbers[i+1]; number != "" {
 					node, _ := a.atlasTerritory(r.id)
-					lines = append(lines, number+"  "+node.Name)
+					name := node.Name
+					if r.file {
+						name = "* " + name
+					}
+					lines = append(lines, number+"  "+name)
 				}
 			}
 		}

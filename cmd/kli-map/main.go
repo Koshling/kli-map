@@ -30,7 +30,9 @@ func main() {
 
 func run(ctx context.Context, args []string, out, errOut io.Writer) (err error) {
 	flags := flag.NewFlagSet("kli-map", flag.ContinueOnError)
-	flags.SetOutput(errOut)
+	// Flag errors can embed terminal controls from argv. main renders them
+	// through Fit. Only the static usage text is written here.
+	flags.SetOutput(io.Discard)
 	size := flags.String("size", string(backend.DefaultSizeMode()), "file size measurement: logical or allocated")
 	demo := flags.Bool("demo", false, "show clearly labeled synthetic metadata")
 	fileDemo := flags.Bool("file-demo", false, "show the original file and volume bars")
@@ -38,13 +40,16 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (err error) 
 	seed := flags.Uint64("seed", 42, "world seed")
 	geometry := flags.String("geometry", "grow", "map generator: grow or voronoi")
 	preview := flags.String("preview", "", "print one synthetic ANSI frame at WIDTHxHEIGHT and exit")
-	scene := flags.String("scene", "world", "preview scene: world, continent, country, selection, info, or empty")
+	scene := flags.String("scene", "world", "preview scene: world, continent, country, region, selection, info, or empty")
 	light := flags.Bool("light", false, "use a palette for light terminal backgrounds")
 	noColor := flags.Bool("no-color", os.Getenv("NO_COLOR") != "", "omit ANSI colors")
 	noAnimation := flags.Bool("no-animation", false, "disable decorative atlas animations")
+	noCache := flags.Bool("no-cache", false, "skip the persistent survey cache")
 	refresh := flags.Duration("refresh", 0, "full survey interval (0 disables, minimum 30s)")
 	list := flags.Bool("list", false, "list local volumes and exit using plain text")
 	if err := flags.Parse(args); err != nil {
+		flags.SetOutput(errOut)
+		flags.Usage()
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
@@ -69,7 +74,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) (err error) 
 		return errors.New("geometry must be grow or voronoi")
 	}
 	options := frontend.Options{Refresh: *refresh, Demo: *demo, FileDemo: *fileDemo, Style: render.MapStyle(*style),
-		Seed: *seed, Voronoi: *geometry == "voronoi", Light: *light, NoAnimation: *noAnimation, NoColor: *noColor}
+		Seed: *seed, Voronoi: *geometry == "voronoi", Light: *light, NoAnimation: *noAnimation, NoColor: *noColor, NoCache: *noCache}
 	if *preview != "" {
 		if *list {
 			return errors.New("preview and list are separate modes")

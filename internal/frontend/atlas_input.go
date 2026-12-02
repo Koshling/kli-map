@@ -377,7 +377,7 @@ func (a *app) atlasNavigateBack() bool {
 }
 
 func (a *app) showEmptyAtlas() {
-	if a.target.Path != "" && a.view.Current.State == backend.Complete && !a.view.Limited && len(a.view.Children) == 0 {
+	if a.target.Path != "" && a.view.Current.State == backend.Complete && !a.view.Cached && !a.view.Limited && len(a.view.Children) == 0 {
 		a.atlas.ui.panel = panelEmpty
 		a.atlas.ui.oldMap = nil
 	}

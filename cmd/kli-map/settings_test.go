@@ -38,6 +38,7 @@ func TestSyntheticLaunchModes(t *testing.T) {
 		{[]string{"--preview=80x24", "--no-color"}, "KLI / MAP"},
 		{[]string{"--preview=80x24", "--file-demo", "--no-color"}, "KLI-MAP"},
 		{[]string{"--demo", "--list"}, "SYNTHETIC DEMO"},
+		{[]string{"--preview=80x24", "--scene=region", "--no-cache", "--no-color"}, "Region / Mainland / Archives/Atlas"},
 	} {
 		out.Reset()
 		if err := run(t.Context(), tc.args, &out, &diagnostics); err != nil || !strings.Contains(out.String(), tc.want) || strings.Contains(out.String(), "\x1b") {
@@ -48,5 +49,27 @@ func TestSyntheticLaunchModes(t *testing.T) {
 		if err := run(t.Context(), args, &out, &diagnostics); err == nil {
 			t.Errorf("accepted %v", args)
 		}
+	}
+}
+
+func TestFlagDiagnosticsDoNotPrintRawArguments(t *testing.T) {
+	var out, diagnostics bytes.Buffer
+	if err := run(t.Context(), []string{"--bad\x1b]0;title\a"}, &out, &diagnostics); err == nil {
+		t.Fatal("invalid flag accepted")
+	}
+	if strings.ContainsAny(diagnostics.String(), "\x1b\a") {
+		t.Fatal("flag diagnostics wrote terminal controls from argv")
+	}
+}
+
+func TestMinimumAtlasPreviewShowsMapAndDemoLabel(t *testing.T) {
+	var out, diagnostics bytes.Buffer
+	if err := run(t.Context(), []string{"--preview=40x10", "--no-color"}, &out, &diagnostics); err != nil {
+		t.Fatal(err)
+	}
+	frame := out.String()
+	if strings.Count(frame, "\n") != 10 || !strings.Contains(frame, "SYNTHETIC DEMO") ||
+		!strings.Contains(frame, "Q quit") || strings.Contains(frame, "Resize terminal") {
+		t.Fatalf("incomplete minimum-size preview: %q", frame)
 	}
 }

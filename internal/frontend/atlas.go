@@ -21,6 +21,7 @@ type Options struct {
 	Light          bool
 	NoAnimation    bool
 	NoColor        bool
+	NoCache        bool
 	SaveSeed       func(uint64) error
 }
 
@@ -43,6 +44,7 @@ type land struct {
 	actual int
 	center int
 	mark   int
+	file   bool
 }
 
 type mapShape [mapCells / 64]uint64
@@ -89,11 +91,11 @@ func newAtlas(options Options) *atlasState {
 	return &atlasState{options: options, snapshots: make(map[backend.ID]backend.Snapshot)}
 }
 
-func (m *atlasState) refresh(volumes []backend.Volume) {
+func (m *atlasState) refresh(volumes []backend.Volume, invalid map[string]bool) {
 	// Retain the last surveyed continents while R replaces their snapshots.
 	roots := make(map[backend.ID]backend.Snapshot, len(volumes))
 	for _, v := range volumes {
-		if old, ok := m.snapshots[v.Root()]; ok {
+		if old, ok := m.snapshots[v.Root()]; ok && !invalid[v.ID] {
 			roots[v.Root()] = old
 		}
 	}
@@ -175,7 +177,24 @@ func territoryWeights(view backend.Snapshot, v backend.Volume, root, used bool) 
 	retainedUnavailable := 0
 	var measured float64
 	unknown := 0
-	for _, child := range view.Children {
+	childrenInView := view.Children
+	if view.Limited && len(view.Previews) != 0 {
+		// Directory summaries are ranked independently. A large file can
+		// displace a directory from Children without displacing its survey.
+		seen := make(map[backend.ID]bool, len(view.Children))
+		for _, child := range view.Children {
+			seen[child.ID] = true
+		}
+		for _, preview := range view.Previews {
+			if !seen[preview.Current.ID] {
+				if len(childrenInView) == len(view.Children) {
+					childrenInView = slices.Clone(view.Children)
+				}
+				childrenInView = append(childrenInView, preview.Current)
+			}
+		}
+	}
+	for _, child := range childrenInView {
 		kind := political
 		if child.State == backend.Unavailable || child.Bytes == 0 && unknownState(child.State) {
 			kind = unknownLand
@@ -191,7 +210,7 @@ func territoryWeights(view backend.Snapshot, v backend.Volume, root, used bool) 
 			omitted -= min(omitted, child.Bytes)
 		}
 		measured += weight
-		children = append(children, land{id: child.ID, kind: kind, weight: weight})
+		children = append(children, land{id: child.ID, kind: kind, weight: weight, file: child.Kind == backend.File})
 	}
 	if view.Limited && omitted > 0 {
 		children = append(children, land{id: view.Current.ID, kind: grouped, weight: float64(omitted)})
@@ -271,6 +290,16 @@ func limitSites(regions []land, parent backend.ID) ([]land, []land) {
 	var marked []land
 	rest := [2]land{{id: parent, kind: grouped}, {id: parent, kind: unknownLand}}
 	for _, r := range regions {
+		if r.id == parent {
+			switch r.kind {
+			case grouped:
+				rest[0].weight += r.weight
+				continue
+			case unknownLand:
+				rest[1].weight += r.weight
+				continue
+			}
+		}
 		if r.weight > 0 && (r.id == parent || len(kept) < maxSites-5) {
 			kept = append(kept, r)
 		} else {
@@ -466,14 +495,21 @@ func (b *atlasBuilder) partition(cells []int, view backend.Snapshot, v backend.V
 				continue
 			}
 			if child, ok := b.snapshot(r.id); ok {
-				b.partition(parts[i], child, v, true, false)
+				interior := make([]int, 0, len(parts[i]))
 				for _, p := range parts[i] {
+					inside := true
 					for _, n := range neighbors(p) {
 						if n < 0 || owners[n] != i {
-							b.surface[p] = base + i
+							inside = false
 							break
 						}
 					}
+					if inside {
+						interior = append(interior, p)
+					}
+				}
+				if len(interior) >= 16 {
+					b.partition(interior, child, v, true, false)
 				}
 			}
 		}

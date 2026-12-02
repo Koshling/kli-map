@@ -42,6 +42,7 @@ type Map struct {
 	Monochrome bool
 	Bounds     MapBounds
 	Sample     func(x, y int) uint8
+	Region     func(x, y int) int
 	Owner      func(x, y int) int
 	Marks      []MapMark
 	Labels     []MapLabel
@@ -77,7 +78,8 @@ type pen struct{ foreground, background uint8 }
 
 var ink = [...]string{"39", "97", "36", "32", "33", "35", "31", "34", "91", "90", "96", "37"}
 var paper = [...]string{"49", "107", "46", "42", "43", "45", "41", "44", "101", "100", "106", "47"}
-var shades = [...]rune{' ', '.', ':', '/', '=', '\\', '+', '~', '?', ',', '*', ';'}
+var shades = [...]rune{' ', '.', ':', '/', '=', '\\', 'x', '~', '?', ',', '*', ';'}
+var brailleShades = [...]rune{0, 0x09, 0x95, 0xaa, 0x5a, 0xa5, 0x69, 0x96, 0xdb, 0x12, 0xff, 0x33}
 
 func (m Map) Rows(width, height int, style MapStyle) []string {
 	return m.Project(width, height, style, 0).Rows(-1, -1, 0, false)
@@ -318,29 +320,29 @@ func (p *Projection) row(y, cursorX, selected int, light bool) string {
 			case ASCII:
 				color := colors[0]
 				glyph, stylePen = shades[color], pen{color, 0}
-				if color >= 2 && color <= 7 && p.world.Owner != nil {
-					cx, cy := coords[0][0], coords[0][1]
-					owner := p.world.Owner(cx, cy)
-					step := max(1, int(1/p.scale))
-					switch {
-					case p.world.Owner(cx-step, cy) != owner:
-						glyph = '|'
-					case p.world.Owner(cx, cy-2*step) != owner:
-						glyph = '-'
+				if color >= 2 && color <= 7 {
+					if edge := p.landEdge(coords[0], false); edge != 0 {
+						glyph = edge
 					}
 				}
 			case Braille:
 				glyph, stylePen = braille(colors)
 				if glyph == '\u28ff' && stylePen.background == 0 {
-					masks := [...]rune{0, 0x09, 0x95, 0xaa, 0x5a, 0xa5, 0x69, 0x96, 0xdb, 0x12, 0xff, 0x33}
-					glyph = 0x2800 + masks[stylePen.foreground]
+					glyph = 0x2800 + brailleShades[stylePen.foreground]
+				}
+				if p.world.Monochrome && colors[0] != 0 && !slices.Contains(colors[:], 0) {
+					if p.mixedLand(coords[:count], colors[:count]) || p.landEdge(coords[0], true) != 0 {
+						glyph = '\u283f'
+					}
 				}
 			default:
 				glyph, stylePen = halfBlock(colors[0], colors[1])
 				if p.world.Monochrome && colors[0] != 0 && colors[1] != 0 {
 					glyph = shades[colors[0]]
-					if colors[0] != colors[1] {
+					if p.mixedLand(coords[:count], colors[:count]) {
 						glyph = '-'
+					} else if edge := p.landEdge(coords[0], true); edge != 0 {
+						glyph = edge
 					}
 				}
 			}
@@ -350,12 +352,12 @@ func (p *Projection) row(y, cursorX, selected int, light bool) string {
 			if light {
 				switch stylePen.foreground {
 				case 1:
-					fg = "37"
+					fg = "30"
 				case 10:
 					fg = "30"
 				}
 				if stylePen.background == 1 {
-					bg = "47"
+					bg = "40"
 				}
 			}
 			row.WriteString("\x1b[" + fg + ";" + bg + "m")
@@ -364,6 +366,50 @@ func (p *Projection) row(y, cursorX, selected int, light bool) string {
 		row.WriteRune(glyph)
 	}
 	return strings.TrimRight(row.String(), " ")
+}
+
+func (p *Projection) regionAt(x, y int) int {
+	if p.world.Region != nil {
+		return p.world.Region(x, y)
+	}
+	if p.world.Owner != nil {
+		return p.world.Owner(x, y)
+	}
+	return 0
+}
+
+func (p *Projection) mixedLand(coords [][2]int, colors []uint8) bool {
+	region := p.regionAt(coords[0][0], coords[0][1])
+	for i, c := range coords[1:] {
+		if colors[i+1] != colors[0] || p.regionAt(c[0], c[1]) != region {
+			return true
+		}
+	}
+	return false
+}
+
+// Draw a boundary at a sample adjacent to another region. Coastlines
+// already have their own shape and should never use the political glyphs.
+func (p *Projection) landEdge(c [2]int, sameShade bool) rune {
+	x, y := c[0], c[1]
+	region := p.regionAt(x, y)
+	if region == 0 {
+		return 0
+	}
+	border := func(nx, ny int) bool {
+		other := p.regionAt(nx, ny)
+		return other != 0 && other != region &&
+			(!sameShade || p.world.Sample(x, y) == p.world.Sample(nx, ny))
+	}
+	step := max(1, int(1/p.scale))
+	switch {
+	case border(x-step, y):
+		return '|'
+	case border(x, y-2*step):
+		return '-'
+	default:
+		return 0
+	}
 }
 
 func intFloor(x float64) int {
