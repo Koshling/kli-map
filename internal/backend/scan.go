@@ -51,7 +51,7 @@ type traversal struct {
 	preview                      bool
 	sub                          int
 	active                       *Snapshot
-	previews                     map[int]*Snapshot
+	previews                     []Snapshot
 }
 
 // Scan measures a directory and its immediate children. Published snapshots
@@ -73,7 +73,6 @@ func scan(ctx context.Context, volume Volume, target ID, mode SizeMode, publish 
 	}
 	if preview {
 		s.pinned = make(map[int]*Snapshot)
-		s.previews = make(map[int]*Snapshot)
 	}
 	s.snapshot.Current.State = Scanning
 	if err := validateTarget(volume, target, mode); err != nil {
@@ -93,6 +92,15 @@ func scan(ctx context.Context, volume Volume, target ID, mode SizeMode, publish 
 		issues := s.snapshot.Issues
 		kind, err := s.visit(dir, entry{name: node.Name, kind: node.Kind}, index, 1)
 		node.Kind, node.State = kind, childState(kind, err, issues != s.snapshot.Issues, s.ctx.Err() != nil)
+		if view := s.active; view != nil {
+			view.Current = *node
+			if s.linkedDirectory {
+				s.pinned[index] = view
+			} else {
+				s.keepPreview(*view)
+			}
+			s.active = nil
+		}
 		if node.State == Unavailable {
 			s.snapshot.UnavailableChildren++
 		}
@@ -110,17 +118,7 @@ func scan(ctx context.Context, volume Volume, target ID, mode SizeMode, publish 
 			s.linkedEntry, s.linkedDirectory = false, false
 			visitChild(index)
 			if !s.linkedEntry && !s.linkedDirectory {
-				slot := stable.keep(&s.snapshot, index, 4096)
-				if slot != index {
-					v := s.previews[index]
-					delete(s.previews, index)
-					if slot >= 0 {
-						delete(s.previews, slot)
-						if v != nil {
-							s.previews[slot] = v
-						}
-					}
-				}
+				stable.keep(&s.snapshot, index, 4096)
 			}
 		}
 		s.progress()
@@ -210,6 +208,9 @@ func (s *traversal) visit(parent *os.File, e entry, child, depth int) (Kind, err
 	}
 	if dir == nil {
 		if info.kind == File {
+			if depth == 1 {
+				s.snapshot.Children[child].Kind = File
+			}
 			s.addFile(child, info)
 		}
 		s.progress()
@@ -340,6 +341,64 @@ func openTarget(ctx context.Context, volume Volume, target ID) (*os.File, error)
 		dir = next
 	}
 	return dir, nil
+}
+
+// FindChildren reads names in one directory on explicit request. Only matching
+// entries need metadata. Returned files have no attributed survey contribution.
+func FindChildren(ctx context.Context, volume Volume, target ID, query string, limit int) ([]Territory, error) {
+	if err := validateTarget(volume, target, Logical); err != nil {
+		return nil, err
+	}
+	if query == "" || limit <= 0 {
+		return nil, nil
+	}
+	dir, err := openTarget(ctx, volume, target)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	query = strings.ToLower(query)
+	var hits []Territory
+	for ctx.Err() == nil {
+		batch, readErr := readEntries(dir)
+		for _, e := range batch {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !strings.Contains(strings.ToLower(e.name), query) {
+				continue
+			}
+			node := Territory{ID: target.child(e.name), Parent: target, Name: e.name, Kind: e.kind}
+			if e.kind == Link || e.kind == Special {
+				node.State = Excluded
+			} else {
+				info, child, err := inspect(dir, e.name, e.kind == Directory, Logical)
+				if child != nil {
+					child.Close()
+				}
+				node.Kind = info.kind
+				switch {
+				case errors.Is(err, errBoundary):
+					node.Kind, node.State = Mount, Excluded
+				case err != nil:
+					node.State = Unavailable
+				case info.kind == Link || info.kind == Special:
+					node.State = Excluded
+				}
+			}
+			hits = append(hits, node)
+			if len(hits) == limit {
+				return hits, nil
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			return hits, nil
+		}
+		if readErr != nil {
+			return hits, readErr
+		}
+	}
+	return nil, ctx.Err()
 }
 
 // Detail reads the selected file's size before hard-link attribution.

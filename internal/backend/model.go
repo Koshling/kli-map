@@ -3,6 +3,7 @@ package backend
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -66,6 +67,11 @@ type Volume struct {
 	spaceIssue           string
 	root                 string
 	mountID              int
+}
+
+// SameMount compares identity and traversal metadata, ignoring usage counters.
+func (v Volume) SameMount(other Volume) bool {
+	return v.ID == other.ID && v.root == other.root && v.mountID == other.mountID && v.Name == other.Name && v.Filesystem == other.Filesystem && v.Removable == other.Removable && slices.Equal(v.Mounts, other.Mounts)
 }
 
 func (v Volume) Root() ID { return ID{Volume: v.ID} }

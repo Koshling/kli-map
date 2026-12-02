@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -108,8 +109,16 @@ func TestAtlasRootMatchesFullSurvey(t *testing.T) {
 	if err := os.Link(path, filepath.Join(v.root, "a-owner")); err != nil {
 		t.Fatal(err)
 	}
+	mkdir(t, filepath.Join(v.root, "empty"))
 	full := Scan(t.Context(), v, v.Root(), Logical, nil)
 	atlas := ScanAtlas(t.Context(), v, v.Root(), Logical, nil)
+	hits, err := FindChildren(t.Context(), v, v.Root(), "EMPTY", 32)
+	if err != nil || len(hits) != 1 || hits[0].Name != "empty" || hits[0].Kind != Directory {
+		t.Fatalf("lookup omitted directory: %+v %v", hits, err)
+	}
+	if len(atlas.Previews) != 1 || atlas.Previews[0].Current.Name != "empty" {
+		t.Error("files displaced independent directory preview")
+	}
 	if !atlas.Limited || atlas.ChildCount != len(full.Children) || len(atlas.Children) != 4096 || atlas.Current != full.Current || atlas.Visited != full.Visited {
 		t.Fatalf("root counts=%d retained=%d atlas bytes=%d reference=%d", atlas.ChildCount, len(atlas.Children), atlas.Current.Bytes, full.Current.Bytes)
 	}
@@ -131,5 +140,43 @@ func BenchmarkAtlasWideSurvey(b *testing.B) {
 			b.Fatal("incomplete wide survey")
 		}
 		b.ReportMetric(float64(len(view.Children)), "retained/op")
+	}
+}
+
+func TestDirectoryPreviewsRankFinalLinkContributions(t *testing.T) {
+	v := testVolume(t)
+	for i := range previewDirectories + 4 {
+		dir := filepath.Join(v.root, fmt.Sprintf("d%02d", i))
+		mkdir(t, dir)
+		write(t, filepath.Join(dir, "own"), strings.Repeat("x", i+1))
+	}
+	source := filepath.Join(v.root, "d15", "z")
+	write(t, source, strings.Repeat("x", 401))
+	for _, name := range []string{"d15/a", "d01/alias", "d00/b", "d00/a"} {
+		if err := os.Link(source, filepath.Join(v.root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	full := Scan(t.Context(), v, v.Root(), Logical, nil)
+	atlas := ScanAtlas(t.Context(), v, v.Root(), Logical, nil)
+	want := slices.Clone(full.Children)
+	slices.SortFunc(want, rank)
+	if atlas.Current != full.Current || len(atlas.Previews) != previewDirectories {
+		t.Fatal("incorrect aggregate or preview count")
+	}
+	for _, view := range atlas.Previews {
+		if !slices.Contains(want[:previewDirectories], view.Current) {
+			t.Fatalf("incorrect ranking: %s", view.Current.Name)
+		}
+		var sum uint64
+		for _, child := range view.Children {
+			sum += child.Bytes
+		}
+		if sum != view.Current.Bytes {
+			t.Errorf("%s subentries=%d parent=%d", view.Current.Name, sum, view.Current.Bytes)
+		}
+		if view.Current.Name == "d00" && childrenByName(view)["a"].Bytes != 401 {
+			t.Error("wrong preview alias received contribution")
+		}
 	}
 }
