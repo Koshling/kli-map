@@ -38,6 +38,9 @@ func TestFitUnicodeAndControls(t *testing.T) {
 	if got := Fit("e\u0301123", 2); got != "e\u03011" {
 		t.Fatalf("combining text = %q", got)
 	}
+	if got := Fit("名\x1b]title\a\r\n\u009b\u009d\u2066", 40); strings.ContainsAny(got, "\x1b\a\r\n\u009b\u009d\u2066") || !strings.HasPrefix(got, "名") {
+		t.Fatalf("control in label: %q", got)
+	}
 	if got := Fit("Имя\x1b[2J\n\u202e", 30); strings.ContainsAny(got, "\x1b\n\u202e") || !strings.HasPrefix(got, "Имя") {
 		t.Fatalf("unsafe text = %q", got)
 	}

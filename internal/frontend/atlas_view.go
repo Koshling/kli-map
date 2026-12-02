@@ -198,6 +198,9 @@ func (a *app) atlasRows(width, height int, phase int) []string {
 		}
 		if a.busy() && (a.pending != nil && a.pending.kind != detail || a.result != nil && !a.discard && a.job.kind == scan) {
 			status = "Surveying / " + string(a.mode)
+			if !a.view.SurveyedAt.IsZero() {
+				status += " / showing " + a.view.SurveyedAt.Local().Format("15:04:05")
+			}
 		}
 	} else if a.busy() {
 		status = "Surveying local volumes"

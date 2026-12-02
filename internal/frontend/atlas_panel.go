@@ -32,15 +32,15 @@ func (a *app) inspectorLines() []string {
 	id := a.atlas.ui.inspected
 	if id.Volume == "" {
 		if a.atlas.options.NoColor {
-			surface := ". free   ? unknown   , unattributed"
+			surface := ". free   ? unknown   , unattributed   ; grouped"
 			if a.atlas.options.Style == "braille" {
-				surface = "⠉ free   ⣛ unknown   ⠒ unattributed"
+				surface = "⠉ free   ⣛ unknown   ⠒ unattributed   ⠳ grouped"
 			}
 			return []string{"Political atlas", surface, "Textures mark territories; blank cells are water", "* locator   # shared locator cell   + cursor", "File measurement: " + string(a.mode)}
 		}
 		return []string{
 			"Political atlas", "Colors mark political territories", "White land: confirmed free space",
-			"Red: Terra Incognita · Gray: unattributed or grouped", "Terminal background: water",
+			"Red: Terra Incognita · Gray: unattributed · Silver: grouped measured", "Terminal background: water",
 			"* locator   # shared locator cell   + cursor", "N lists numbered labels",
 			"File measurement: " + string(a.mode),
 		}
@@ -75,6 +75,12 @@ func (a *app) inspectorLines() []string {
 		if node, ok := a.atlasTerritory(id); ok {
 			lines = append(lines, "Survey: "+node.State.String())
 		}
+		if view, ok := a.atlas.snapshot(id); ok && !view.SurveyedAt.IsZero() {
+			lines = append(lines, "Last survey: "+detailDate(view.SurveyedAt))
+		}
+		if a.atlas.rootWaiting(id) {
+			lines = append(lines, "Awaiting updated survey")
+		}
 		return lines
 	}
 	node, ok := a.atlasTerritory(id)
@@ -106,11 +112,10 @@ func (a *app) inspectorLines() []string {
 				dirs++
 			}
 		}
-		prefix := ""
-		if view.Limited || view.Current.State != backend.Complete {
-			prefix = "Known "
+		lines = append(lines, fmt.Sprintf("Discovered children: %d / retained: %d", view.ChildCount, len(view.Children)), fmt.Sprintf("Retained sample: %d files, %d directories", files, dirs))
+		if view.UnavailableChildren > 0 {
+			lines = append(lines, fmt.Sprintf("Inaccessible children: %d (size unknown)", view.UnavailableChildren))
 		}
-		lines = append(lines, fmt.Sprintf("%schildren: %d files, %d directories", prefix, files, dirs))
 		if len(extensions) != 0 {
 			names := make([]string, 0, len(extensions))
 			for name := range extensions {
@@ -122,9 +127,9 @@ func (a *app) inspectorLines() []string {
 				}
 				return names[i] < names[j]
 			})
-			label := "Common extensions: "
+			label := "Extensions in retained files: "
 			if files > 1024 {
-				label = "Common extensions (sample): "
+				label = "Extensions in first 1024 retained files: "
 			}
 			lines = append(lines, label+strings.Join(names[:min(len(names), 5)], ", "))
 		}
@@ -152,8 +157,13 @@ func detailDate(t time.Time) string {
 
 const searchLimit = 32
 
+func (a *app) canFindChildren() bool {
+	return !a.demo && a.target.Volume != "" && a.view.Limited && a.atlas.ui.query != ""
+}
+
 func (a *app) searchAtlas() {
 	u := &a.atlas.ui
+	u.searched = false
 	clear(u.results)
 	u.results = u.results[:0]
 	query := strings.ToLower(u.query)
@@ -187,7 +197,10 @@ func (a *app) searchAtlas() {
 	}
 	for _, id := range ids {
 		view := a.atlas.snapshots[id]
-		if search(view) || slices.ContainsFunc(view.Previews, search) {
+		if search(view) || slices.ContainsFunc(view.Previews, func(preview backend.Snapshot) bool {
+			add(preview.Current)
+			return len(u.results) >= searchLimit || search(preview)
+		}) {
 			return
 		}
 	}
@@ -216,7 +229,11 @@ func (a *app) drawAtlasPanel(rows []string, width, phase int) {
 	case panelSearch:
 		lines = []string{"Search surveyed names", "/ " + u.query}
 		if len(u.results) == 0 && u.query != "" {
-			lines = append(lines, "No known matches")
+			if u.searched {
+				lines = append(lines, "No matching children")
+			} else {
+				lines = append(lines, "No known matches")
+			}
 		}
 		page := max(1, available-4)
 		start := u.choice / page * page
@@ -234,6 +251,9 @@ func (a *app) drawAtlasPanel(rows []string, width, phase int) {
 		}
 		if len(u.results) == searchLimit {
 			lines = append(lines, "Showing up to 32 matches")
+		}
+		if a.canFindChildren() {
+			lines = append(lines, "Tab: search immediate children on disk")
 		}
 		lines = append(lines, "Up/Down choose   Enter go   Esc close")
 	case panelSeed:
@@ -262,7 +282,7 @@ func (a *app) drawAtlasPanel(rows []string, width, phase int) {
 	case panelHelp:
 		lines = []string{
 			"Atlas controls", "Arrows / mouse hover: move and select",
-			"Tab / left click: cycle objects at the cursor", "Enter / + / wheel up: enter territory",
+			"Tab: cycle objects at the cursor", "Left click / Enter / + / wheel up: enter territory",
 			"Backspace / - / wheel down: go back", "K / right click: information or map legend",
 			"/ search   A area   S graphics   G seed   N numbers", "R refresh   Esc close or cancel   Q quit",
 		}

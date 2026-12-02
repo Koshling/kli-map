@@ -20,6 +20,7 @@ const (
 	scan
 	detail
 	scanRoot
+	findChildren
 )
 
 type request struct {
@@ -27,6 +28,7 @@ type request struct {
 	volume    backend.Volume
 	id        backend.ID
 	directory bool
+	query     string
 }
 
 type result struct {
@@ -35,6 +37,7 @@ type result struct {
 	file    *backend.Details
 	err     error
 	final   bool
+	hits    []backend.Territory
 }
 
 type app struct {
@@ -63,6 +66,8 @@ func List(ctx context.Context, demo bool) ([]backend.Volume, error) {
 }
 
 func Run(ctx context.Context, terminalSession *terminal.Session, out io.Writer, mode backend.SizeMode, options Options) error {
+	ctx, stopJobs := context.WithCancel(ctx)
+	defer stopJobs()
 	a := app{mode: mode, demo: options.Demo, pending: &request{kind: discover}}
 	if !options.FileDemo {
 		a.atlas = newAtlas(options)
@@ -192,15 +197,24 @@ func Run(ctx context.Context, terminalSession *terminal.Session, out io.Writer, 
 }
 
 func (a *app) updateDevices(volumes []backend.Volume) bool {
-	old := a.volumes
-	contains := func(vs []backend.Volume, id string) bool {
-		return slices.ContainsFunc(vs, func(v backend.Volume) bool { return v.ID == id })
-	}
-	changed := len(volumes) != len(old)
 	m := a.atlas
+	current := make(map[string]backend.Volume, len(volumes))
 	for _, v := range volumes {
-		if !contains(old, v.ID) {
+		current[v.ID] = v
+	}
+	changed := len(volumes) != len(a.volumes)
+	invalid := make(map[string]bool)
+	for _, old := range a.volumes {
+		v, ok := current[old.ID]
+		if !ok || !old.SameMount(v) {
+			invalid[old.ID] = true
 			changed = true
+		}
+	}
+	for _, v := range volumes {
+		if _, ok := a.volume(v.ID); !ok || invalid[v.ID] {
+			changed = true
+			m.finishRoot(v.Root())
 			m.rootQueue = append(m.rootQueue, v)
 		}
 	}
@@ -210,17 +224,24 @@ func (a *app) updateDevices(volumes []backend.Volume) bool {
 	selected := a.selectedID()
 	a.volumes = volumes
 	for id := range m.snapshots {
-		if !contains(volumes, id.Volume) {
+		if invalid[id.Volume] {
 			delete(m.snapshots, id)
 		}
 	}
-	m.recent = slices.DeleteFunc(m.recent, func(id backend.ID) bool { return !contains(volumes, id.Volume) })
-	m.rootQueue = slices.DeleteFunc(m.rootQueue, func(v backend.Volume) bool { return !contains(volumes, v.ID) })
-	if a.job.id.Volume != "" && a.result != nil && !contains(volumes, a.job.id.Volume) {
-		a.stop()
+	m.recent = slices.DeleteFunc(m.recent, func(id backend.ID) bool { return invalid[id.Volume] })
+	m.rootQueue = slices.DeleteFunc(m.rootQueue, func(v backend.Volume) bool { return current[v.ID].ID == "" })
+	if a.pending != nil && invalid[a.pending.id.Volume] {
+		a.pending = nil
 	}
-	if a.target.Volume != "" && !contains(volumes, a.target.Volume) {
-		a.stop()
+	if a.result != nil && invalid[a.job.id.Volume] {
+		a.cancel()
+		a.discard = true
+		m.progress = nil
+	}
+	if invalid[a.target.Volume] && current[a.target.Volume].ID != "" && a.target.Path != "" {
+		m.ui.refresh = a.target
+	}
+	if invalid[a.target.Volume] && current[a.target.Volume].ID == "" {
 		a.target = backend.ID{}
 		a.view = backend.Snapshot{}
 		a.file = nil
@@ -229,7 +250,7 @@ func (a *app) updateDevices(volumes []backend.Volume) bool {
 		a.message = "Selected volume is no longer available"
 	}
 	m.ui.infoLines = nil
-	if m.ui.inspected.Volume != "" && !contains(volumes, m.ui.inspected.Volume) {
+	if m.ui.inspected.Volume != "" && invalid[m.ui.inspected.Volume] {
 		m.ui.panel = panelNone
 		m.ui.inspected = backend.ID{}
 		a.file = nil
@@ -240,6 +261,9 @@ func (a *app) updateDevices(volumes []backend.Volume) bool {
 	}
 	m.frame = nil
 	m.pathDirty = true
+	if invalid[selected.Volume] {
+		selected = backend.ID{}
+	}
 	a.restoreSelection(selected)
 	if !a.busy() {
 		a.nextRoot()
@@ -302,6 +326,8 @@ func (a *app) start(parent context.Context) {
 				})
 			}
 			final.view = &view
+		case findChildren:
+			final.hits, final.err = backend.FindChildren(ctx, req.volume, req.id, req.query, searchLimit)
 		case detail:
 			var file backend.Details
 			if demo && req.directory {
@@ -347,8 +373,8 @@ func (a *app) accept(r result) {
 	}
 	switch a.job.kind {
 	case discover:
-		if r.err != nil && r.volumes == nil {
-			a.view.Current.State = backend.Unavailable
+		if r.err != nil {
+			a.nextRoot()
 			return
 		}
 		old := a.selectedID()
@@ -379,10 +405,16 @@ func (a *app) accept(r result) {
 	case scanRoot:
 		if r.view != nil {
 			a.atlas.save(*r.view)
+			if a.target == a.job.id {
+				a.view = *r.view
+			}
+			if a.target.Volume == a.job.id.Volume {
+				a.atlas.pathDirty = true
+			}
 		}
 		if r.final {
 			a.atlas.finishRoot(a.job.id)
-			if id := a.atlas.ui.refresh; id.Volume != "" {
+			if id := a.atlas.ui.refresh; id.Volume == a.job.id.Volume && id.Path != "" && id == a.target {
 				a.atlas.ui.refresh = backend.ID{}
 				a.atlas.pathDirty = true
 				a.queue(request{kind: scan, volume: a.job.volume, id: id})
@@ -409,14 +441,24 @@ func (a *app) accept(r result) {
 				a.nextRoot()
 			}
 		}
+	case findChildren:
+		u := &a.atlas.ui
+		if u.panel == panelSearch && u.query == a.job.query && a.target == a.job.id {
+			u.results, u.choice = r.hits, 0
+			u.searched = r.err == nil
+		}
+		a.nextRoot()
 	case detail:
 		if a.selectedID() == a.job.id || a.atlas != nil && a.atlas.ui.inspected == a.job.id {
 			a.file = r.file
 		}
+		if r.final && a.pending == nil {
+			a.nextRoot()
+		}
 	}
 	if a.atlas != nil {
 		a.atlas.progress = nil
-		if a.atlas.ui.panel == panelSearch {
+		if a.atlas.ui.panel == panelSearch && !a.atlas.ui.searched {
 			a.searchAtlas()
 			a.atlas.ui.choice = min(a.atlas.ui.choice, max(0, len(a.atlas.ui.results)-1))
 		}
