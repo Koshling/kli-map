@@ -17,9 +17,26 @@ const enterScreen = "\x1b[?1049h\x1b[?25l"
 const leaveScreen = "\x1b[0m\x1b[?1049l\x1b[?25h"
 
 type Session struct {
-	Keys  <-chan rune
-	Size  func() (int, int, error)
-	Close func() error
+	Events <-chan Event
+	Size   func() (int, int, error)
+	Close  func() error
+}
+
+type Pointer uint8
+
+const (
+	Move Pointer = iota + 1
+	Select
+	Inspect
+	ZoomIn
+	ZoomOut
+)
+
+type Event struct {
+	Key     rune
+	Pointer Pointer
+	X, Y    int
+	Paste   bool
 }
 
 func screen(sequence string) error {
@@ -30,27 +47,27 @@ func screen(sequence string) error {
 	return err
 }
 
-func session(size func() (int, int, error), restore func() error, input func(chan<- rune, <-chan struct{})) (*Session, error) {
-	if err := screen(enterScreen); err != nil {
-		return nil, errors.Join(err, screen(leaveScreen), restore())
+func session(size func() (int, int, error), restore func() error, input func(chan<- Event, <-chan struct{}), enable, disable string) (*Session, error) {
+	if err := screen(enterScreen + enable); err != nil {
+		return nil, errors.Join(err, screen(disable+leaveScreen), restore())
 	}
-	keys := make(chan rune)
+	events := make(chan Event)
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		defer close(keys)
-		input(keys, stop)
+		defer close(events)
+		input(events, stop)
 	}()
-	return &Session{Keys: keys, Size: size, Close: func() error {
+	return &Session{Events: events, Size: size, Close: func() error {
 		close(stop)
 		<-done
-		return errors.Join(screen(leaveScreen), restore())
+		return errors.Join(screen(disable+leaveScreen), restore())
 	}}, nil
 }
 
-func send(keys chan<- rune, stop <-chan struct{}, key rune) bool {
+func send(events chan<- Event, stop <-chan struct{}, event Event) bool {
 	select {
-	case keys <- key:
+	case events <- event:
 		return true
 	case <-stop:
 		return false

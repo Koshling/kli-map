@@ -18,7 +18,7 @@ func ioctl(fd, request uintptr, data unsafe.Pointer) error {
 	return nil
 }
 
-func Open() (*Session, error) {
+func Open(mouse bool) (*Session, error) {
 	var old syscall.Termios
 	if err := ioctl(os.Stdin.Fd(), syscall.TCGETS, unsafe.Pointer(&old)); err != nil {
 		return nil, err
@@ -41,9 +41,14 @@ func Open() (*Session, error) {
 	if err := ioctl(uintptr(fd), syscall.TCSETS, unsafe.Pointer(&mode)); err != nil {
 		return nil, errors.Join(err, syscall.Close(fd))
 	}
+	enable, disable := "\x1b[?2004h", "\x1b[?2004l"
+	if mouse {
+		enable += "\x1b[?1003h\x1b[?1006h"
+		disable += "\x1b[?1006l\x1b[?1003l"
+	}
 	return session(size, func() error {
 		return errors.Join(ioctl(uintptr(fd), syscall.TCSETS, unsafe.Pointer(&old)), syscall.Close(fd))
-	}, func(keys chan<- rune, stop <-chan struct{}) {
+	}, func(events chan<- Event, stop <-chan struct{}) {
 		poll := pollFD{fd: int32(fd), events: 1}
 		var parser keyParser
 		var bytes [64]byte
@@ -66,10 +71,10 @@ func Open() (*Session, error) {
 				return
 			}
 			if n == 0 {
-				if parser.escape == 1 && !send(keys, stop, 27) {
+				if parser.escape == 1 && !parser.paste && !send(events, stop, Event{Key: 27}) {
 					return
 				}
-				parser.escape = 0
+				parser.escape, parser.length = 0, 0
 				continue
 			}
 			read, err := syscall.Read(fd, bytes[:])
@@ -80,48 +85,16 @@ func Open() (*Session, error) {
 				return
 			}
 			for _, b := range bytes[:read] {
-				for _, key := range parser.feed(b) {
-					if key != 0 && !send(keys, stop, key) {
-						return
-					}
+				event := parser.feed(b)
+				if event != (Event{}) && !send(events, stop, event) {
+					return
 				}
 			}
 		}
-	})
+	}, enable, disable)
 }
 
 type pollFD struct {
 	fd              int32
 	events, revents int16
-}
-
-type keyParser struct{ escape uint8 }
-
-func (p *keyParser) feed(b byte) [2]rune {
-	switch p.escape {
-	case 1:
-		p.escape = 0
-		if b == '[' || b == 'O' {
-			p.escape = 2
-			return [2]rune{}
-		}
-		if b == 27 {
-			p.escape = 1
-			return [2]rune{27}
-		}
-		return [2]rune{27, rune(b)}
-	case 2:
-		if b >= 0x40 && b <= 0x7e {
-			p.escape = 0
-			if b >= 'A' && b <= 'D' {
-				return [2]rune{[4]rune{Up, Down, Right, Left}[b-'A']}
-			}
-		}
-		return [2]rune{}
-	}
-	if b == 27 {
-		p.escape = 1
-		return [2]rune{}
-	}
-	return [2]rune{rune(b)}
 }

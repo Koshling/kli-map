@@ -17,7 +17,7 @@ import (
 func demoAtlas(voronoi bool) app {
 	a := app{mode: backend.Logical, demo: true, volumes: backend.DemoVolumes(), atlas: newAtlas(Options{Seed: 42, Style: render.HalfBlock, Voronoi: voronoi})}
 	for _, v := range a.volumes {
-		a.atlas.save(backend.DemoScan(v, v.Root(), a.mode))
+		a.atlas.save(backend.DemoScanAtlas(v, v.Root(), a.mode))
 	}
 	return a
 }
@@ -29,18 +29,22 @@ func TestAtlasDeterminismAndStability(t *testing.T) {
 		slices.Reverse(a.volumes)
 		v := a.volumes[1]
 		view := a.atlas.snapshots[v.Root()]
+		view.Children = slices.Clone(view.Children)
 		slices.Reverse(view.Children)
 		a.atlas.save(view)
 		if !slices.Equal(original.surface, a.atlasFrame().surface) || !slices.Equal(original.land, a.atlasFrame().land) {
 			t.Fatal("enumeration changed the map")
 		}
-		for i := range view.Children {
-			if view.Children[i].ID.Path == "Archives" {
-				view.Children[i].Bytes += 4 * 1024 * 1024
-			}
+		index := slices.IndexFunc(view.Children, func(node backend.Territory) bool { return node.ID.Path == "Archives" })
+		if index < 0 {
+			t.Fatal("Archives missing from the fixture")
 		}
+		view.Children[index].Bytes += 4 * 1024 * 1024
 		a.atlas.save(view)
 		updated := a.atlasFrame()
+		if slices.Equal(original.surface, updated.surface) {
+			t.Fatal("changed contribution did not change area ownership")
+		}
 		moved := 0
 		for i := range original.land {
 			if original.land[i].center != updated.land[i].center {
@@ -84,6 +88,7 @@ func TestAtlasSizesStylesAndNavigation(t *testing.T) {
 		}
 		a.key('s')
 	}
+	selectAtlas(t, &a, a.volumes[0].Root())
 	a.key(13)
 	if a.target.Path != "" || a.target.Volume == "" || a.busy() {
 		t.Fatal("opening the mainland should reuse the surveyed root")
@@ -95,6 +100,7 @@ func TestAtlasSizesStylesAndNavigation(t *testing.T) {
 			t.Fatal("partition escaped the parent shape")
 		}
 	}
+	selectAtlas(t, &a, backend.ID{Volume: a.target.Volume, Path: "Archives"})
 	a.key(13)
 	if a.target.Path != "Archives" {
 		t.Fatal("recursive navigation failed")
@@ -135,21 +141,42 @@ func TestAtlasSurveyRefreshAndCancel(t *testing.T) {
 	}
 }
 
-func TestAtlasHorizontalArrowsSelect(t *testing.T) {
+func selectAtlas(t *testing.T, a *app, id backend.ID) {
+	t.Helper()
+	a.atlasProjection(119, 23)
+	if !a.placeCursor(id) {
+		t.Fatalf("%v is not selectable on the current map", id)
+	}
+}
+
+func TestAtlasSpatialArrowsAndMouse(t *testing.T) {
 	a := demoAtlas(false)
-	a.key(terminal.Right)
-	if a.target.Volume != "" || a.selectedID() != a.volumes[1].Root() {
-		t.Fatal("Right should select the next volume without entering it")
+	p := a.atlasProjection(119, 23)
+	u := &a.atlas.ui
+	a.aim(0, 0, false)
+	if a.selectedID() != (backend.ID{}) {
+		t.Fatal("water should clear the selection")
 	}
-	a.key(terminal.Left)
-	if a.selectedID() != a.volumes[0].Root() {
-		t.Fatal("Left should select the previous volume")
-	}
-	a.key('\r')
 	a.key(terminal.Right)
-	a.key(terminal.Left)
-	if a.target != a.volumes[0].Root() || a.selectedID().Path != "Archives" {
-		t.Fatal("arrows should change selection within the same territory")
+	a.key(terminal.Down)
+	if u.x != 1 || u.y != 1 || a.busy() || u.projection != p {
+		t.Fatal("the cursor should move in both axes without a survey or projection rebuild")
+	}
+	archive := backend.ID{Volume: a.volumes[0].ID, Path: "Archives"}
+	selectAtlas(t, &a, archive)
+	x, y := u.x, u.y
+	a.pointer(terminal.Event{Pointer: terminal.Move, X: 0, Y: 3})
+	a.pointer(terminal.Event{Pointer: terminal.Move, X: x, Y: y + 3})
+	if a.selectedID() != archive || a.busy() {
+		t.Fatalf("hover landed on %v", a.selectedID())
+	}
+	a.pointer(terminal.Event{Pointer: terminal.ZoomIn, X: x, Y: y + 3})
+	if a.target != archive {
+		t.Fatal("wheel did not enter the visible country")
+	}
+	a.key(8)
+	if a.target != a.volumes[0].Root() {
+		t.Fatal("direct entry should preserve the hierarchy")
 	}
 	a.key(8)
 	if a.target.Volume != "" {
@@ -241,7 +268,7 @@ func TestAtlasVolumeAndDirectoryChanges(t *testing.T) {
 	before := a.atlasFrame()
 	a.volumes = a.volumes[:1]
 	a.atlas.frame = nil
-	if after := a.atlasFrame(); len(after.groups) != 1 || before.land[0].center != after.land[0].center {
+	if after := a.atlasFrame(); before.land[0].center != after.land[0].center || after.groups[v.Root()] == (mapShape{}) {
 		t.Fatal("removing an island moved the mainland center")
 	}
 	view := a.atlas.snapshots[v.Root()]
@@ -294,7 +321,10 @@ func TestAtlasManyDisparateVolumes(t *testing.T) {
 	a.volumes = append(a.volumes, backend.Volume{ID: "unknown"})
 	f := a.atlasFrame()
 	var occupied mapShape
-	for _, shape := range f.groups {
+	for id, shape := range f.groups {
+		if id.Path != "" {
+			continue // Countries are deliberately inside their continent.
+		}
 		for i, word := range shape {
 			if occupied[i]&word != 0 {
 				t.Fatal("continents overlap")
@@ -342,8 +372,91 @@ func TestAtlasDemoAreas(t *testing.T) {
 			}
 		}
 		for i, r := range f.land {
+			if r.color == 0 && r.target > 0 && r.actual*10 < r.target*9 {
+				t.Errorf("continent %s only reached %d of %d cells", r.id.Volume, r.actual, r.target)
+			}
 			t.Logf("voronoi=%t %s/%s kind=%d target=%d actual=%d parts=%d point=%t", voronoi, r.id.Volume, r.id.Path, r.kind, r.target, r.actual, parts[i], r.mark >= 0)
 		}
+	}
+}
+
+func TestAtlasSearchSeedAndEmptyDirectory(t *testing.T) {
+	a := demoAtlas(false)
+	a.key('/')
+	for _, key := range "写真" {
+		a.key(key)
+	}
+	u := &a.atlas.ui
+	if len(u.results) != 1 || u.results[0].ID.Path != "Мастерская/写真" || a.busy() {
+		t.Fatalf("Unicode search: %v", u.results)
+	}
+	a.key('\r')
+	if a.target.Path != "Мастерская/写真" {
+		t.Fatal("search did not enter the result")
+	}
+	a.start(t.Context())
+	receive(t, &a)
+	frame := a.atlasFrame()
+	if len(a.atlas.path) != 3 {
+		t.Fatal("search did not retain the hierarchy")
+	}
+	a.key('a')
+	if a.atlasFrame() == frame || a.busy() || len(a.atlas.path) != 3 {
+		t.Fatal("area should rebuild the same depth from snapshots without a survey")
+	}
+	var persisted uint64
+	a.atlas.options.SaveSeed = func(seed uint64) error { persisted = seed; return nil }
+	a.key('g')
+	a.key(8)
+	a.key(8)
+	a.key('7')
+	a.key('\r')
+	if persisted != 7 || a.atlas.options.Seed != 7 || !a.atlas.pathDirty || a.busy() {
+		t.Fatal("new seed was not applied or persisted")
+	}
+	a.key(8)
+	a.key(8)
+	a.key(8)
+	a.key('/')
+	for _, key := range "Empty" {
+		a.key(key)
+	}
+	a.key('\r')
+	if a.atlas.ui.panel != panelEmpty || a.busy() {
+		t.Fatal("a confirmed empty directory should show the cat without another scan")
+	}
+	a.key(27)
+	if a.atlas.ui.panel != panelNone || a.animationInterval() != 0 {
+		t.Fatal("closing the cat should stop the animation")
+	}
+}
+
+func TestAtlasRefreshReturnsFromMissingDirectory(t *testing.T) {
+	a := demoAtlas(false)
+	v := a.volumes[0]
+	id := backend.ID{Volume: v.ID, Path: "Archives"}
+	a.navigateAtlas(id, backend.ID{})
+	a.start(t.Context())
+	receive(t, &a)
+	a.key('r')
+	a.start(t.Context())
+	receive(t, &a)
+	if a.pending == nil || a.pending.kind != scanRoot || a.pending.id != v.Root() {
+		t.Fatal("refresh should re-survey the ancestor volume first")
+	}
+	a.start(t.Context())
+	receive(t, &a)
+	if a.pending == nil || a.pending.id != id {
+		t.Fatal("refresh should recheck the selected directory")
+	}
+	a.start(t.Context())
+	a.accept(result{view: &backend.Snapshot{Current: backend.Territory{ID: id, State: backend.Unavailable}, Missing: true}, final: true})
+	if a.target != v.Root() || a.busy() || !strings.Contains(a.message, "no longer available") {
+		t.Fatal("a missing directory should return to the nearest available parent")
+	}
+	a.atlasFrame()
+	if len(a.atlas.path) != 1 {
+		t.Fatal("refresh retained a path to the missing directory")
 	}
 }
 
@@ -367,4 +480,26 @@ func BenchmarkAtlas(b *testing.B) {
 			})
 		}
 	}
+}
+
+func BenchmarkAtlasFrame(b *testing.B) {
+	b.Run("cursor", func(b *testing.B) {
+		a := demoAtlas(false)
+		a.rows(120, 30, 0)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			a.aim(10+i%80, 11, false)
+			a.rows(120, 30, 0)
+		}
+	})
+	b.Run("resize", func(b *testing.B) {
+		a := demoAtlas(false)
+		a.rows(120, 30, 0)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			a.rows(120+40*(i%2), 30+20*(i%2), 0)
+		}
+	})
 }
